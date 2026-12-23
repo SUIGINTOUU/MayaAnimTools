@@ -1,0 +1,660 @@
+# -*- coding: utf-8 -*-
+"""
+PySide6 / PySide2 UI for the Maya 2027 LZ_RIG IK-to-FK Keyframes-Only Baker.
+"""
+
+from __future__ import annotations
+
+import traceback
+from typing import Dict, List, Optional
+
+import maya.cmds as cmds
+import maya.OpenMayaUI as omui
+
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+    from shiboken6 import wrapInstance
+except ImportError:  # Fallback for older Maya versions
+    from PySide2 import QtCore, QtGui, QtWidgets
+    from shiboken2 import wrapInstance
+
+from . import lz_rig_adapter as adapter
+
+WINDOW_OBJECT_NAME = "LZ_IK2FK_KeyframesOnly_Window"
+WINDOW_TITLE = "LZ_RIG IK → FK 关键帧烘焙工具 (Maya 2027)"
+
+_WINDOW_INSTANCE: Optional["LZIkToFkWindow"] = None
+
+
+def _maya_main_window() -> Optional[QtWidgets.QWidget]:
+    ptr = omui.MQtUtil.mainWindow()
+    if ptr is None:
+        return None
+    return wrapInstance(int(ptr), QtWidgets.QWidget)
+
+
+def _qt_window_flag():
+    return getattr(QtCore.Qt, "Window", None) or QtCore.Qt.WindowType.Window
+
+
+def _qt_align_right():
+    return getattr(QtCore.Qt, "AlignRight", None) or QtCore.Qt.AlignmentFlag.AlignRight
+
+
+def _qt_align_vcenter():
+    return getattr(QtCore.Qt, "AlignVCenter", None) or QtCore.Qt.AlignmentFlag.AlignVCenter
+
+
+class LZIkToFkWindow(QtWidgets.QDialog):
+    def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName(WINDOW_OBJECT_NAME)
+        self.setWindowTitle(WINDOW_TITLE)
+        self.setWindowFlags(self.windowFlags() | _qt_window_flag())
+        self.setMinimumWidth(470)
+        self.resize(500, 680)
+
+        self._limb_checks: Dict[str, QtWidgets.QCheckBox] = {}
+        self._limb_status_labels: Dict[str, QtWidgets.QLabel] = {}
+
+        self._build_ui()
+        self._apply_style()
+        self._connect_signals()
+        self.refresh_scene_state()
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        # Header
+        header = QtWidgets.QLabel("IK → FK 仅关键帧保真烘焙工具")
+        header.setObjectName("HeaderTitle")
+        subtitle = QtWidgets.QLabel("适配 LZ_RIG_Grp 引用角色 · 拒绝满帧密烘 · 贝塞尔切线拟合 + 精度校验")
+        subtitle.setObjectName("HeaderSub")
+        root.addWidget(header)
+        root.addWidget(subtitle)
+
+        # 1. Character / Namespace Group
+        char_grp = QtWidgets.QGroupBox("1. 目标角色 (Namespace)")
+        char_lay = QtWidgets.QHBoxLayout(char_grp)
+        self.ns_combo = QtWidgets.QComboBox()
+        self.ns_combo.setMinimumHeight(26)
+        self.btn_ns_from_sel = QtWidgets.QPushButton("从选中获取")
+        self.btn_refresh = QtWidgets.QPushButton("刷新")
+        self.btn_refresh.setFixedWidth(58)
+        char_lay.addWidget(self.ns_combo, 1)
+        char_lay.addWidget(self.btn_ns_from_sel)
+        char_lay.addWidget(self.btn_refresh)
+        root.addWidget(char_grp)
+
+        # 2. Limbs Group
+        limb_grp = QtWidgets.QGroupBox("2. 转换肢体")
+        limb_v = QtWidgets.QVBoxLayout(limb_grp)
+        limb_grid = QtWidgets.QGridLayout()
+        limb_grid.setHorizontalSpacing(14)
+        limb_grid.setVerticalSpacing(6)
+
+        for idx, key in enumerate(adapter.LIMB_ORDER):
+            row = idx // 2
+            col = (idx % 2) * 2
+            cb = QtWidgets.QCheckBox(adapter.LIMB_LABELS[key])
+            cb.setChecked(True)
+            st = QtWidgets.QLabel("--")
+            st.setObjectName("ModeBadge")
+            st.setAlignment(_qt_align_right() | _qt_align_vcenter())
+            self._limb_checks[key] = cb
+            self._limb_status_labels[key] = st
+            limb_grid.addWidget(cb, row, col)
+            limb_grid.addWidget(st, row, col + 1)
+
+        limb_v.addLayout(limb_grid)
+
+        quick_row = QtWidgets.QHBoxLayout()
+        self.btn_sel_all_limbs = QtWidgets.QPushButton("全选四肢")
+        self.btn_sel_ik_limbs = QtWidgets.QPushButton("仅选当前 IK 肢体")
+        self.btn_sel_from_maya = QtWidgets.QPushButton("按当前选中识别")
+        quick_row.addWidget(self.btn_sel_all_limbs)
+        quick_row.addWidget(self.btn_sel_ik_limbs)
+        quick_row.addWidget(self.btn_sel_from_maya)
+        limb_v.addLayout(quick_row)
+
+        extra_row = QtWidgets.QHBoxLayout()
+        self.cb_match_toe = QtWidgets.QCheckBox("腿部同步匹配脚趾 (toe0_ctrl)")
+        self.cb_match_toe.setChecked(True)
+        self.cb_match_stretch = QtWidgets.QCheckBox("同步匹配拉伸 (Stretch)")
+        self.cb_match_stretch.setChecked(True)
+        extra_row.addWidget(self.cb_match_toe)
+        extra_row.addWidget(self.cb_match_stretch)
+        limb_v.addLayout(extra_row)
+        root.addWidget(limb_grp)
+
+        # 3. Time Range Group
+        time_grp = QtWidgets.QGroupBox("3. 时间范围")
+        time_v = QtWidgets.QVBoxLayout(time_grp)
+
+        self.rb_time_full = QtWidgets.QRadioButton("整个时间滑块")
+        self.rb_time_full.setChecked(True)
+        self.rb_time_highlight = QtWidgets.QRadioButton("时间滑块高亮选区 (Shift+拖选)")
+        self.rb_time_custom = QtWidgets.QRadioButton("自定义起止帧")
+
+        time_v.addWidget(self.rb_time_full)
+        time_v.addWidget(self.rb_time_highlight)
+
+        custom_row = QtWidgets.QHBoxLayout()
+        custom_row.addWidget(self.rb_time_custom)
+        custom_row.addWidget(QtWidgets.QLabel("起始:"))
+        self.spin_start = QtWidgets.QDoubleSpinBox()
+        self.spin_start.setRange(-100000.0, 100000.0)
+        self.spin_start.setDecimals(1)
+        self.spin_start.setValue(1.0)
+        custom_row.addWidget(self.spin_start)
+        custom_row.addWidget(QtWidgets.QLabel("结束:"))
+        self.spin_end = QtWidgets.QDoubleSpinBox()
+        self.spin_end.setRange(-100000.0, 100000.0)
+        self.spin_end.setDecimals(1)
+        self.spin_end.setValue(100.0)
+        custom_row.addWidget(self.spin_end)
+        self.btn_pull_range = QtWidgets.QPushButton("读取滑块")
+        custom_row.addWidget(self.btn_pull_range)
+        time_v.addLayout(custom_row)
+        root.addWidget(time_grp)
+
+        # 4. Keyframes-Only Baking Strategy Group
+        bake_grp = QtWidgets.QGroupBox("4. 关键帧策略（核心：不满帧烘焙）")
+        bake_v = QtWidgets.QVBoxLayout(bake_grp)
+
+        self.rb_mode_adaptive = QtWidgets.QRadioButton(
+            "智能保真关键帧（推荐：保留原关键帧，仅误差超限时补最少帧）"
+        )
+        self.rb_mode_adaptive.setChecked(True)
+        self.rb_mode_strict = QtWidgets.QRadioButton(
+            "严格仅原关键帧（零补帧，仅在原关键帧位置对齐 + 切线拟合）"
+        )
+        self.rb_mode_reduce = QtWidgets.QRadioButton(
+            "稀疏精简重拟合（源 IK 本身是满帧动捕/烘焙数据时使用）"
+        )
+        bake_v.addWidget(self.rb_mode_adaptive)
+        bake_v.addWidget(self.rb_mode_strict)
+        bake_v.addWidget(self.rb_mode_reduce)
+
+        # Tolerance controls
+        tol_row = QtWidgets.QHBoxLayout()
+        tol_row.addWidget(QtWidgets.QLabel("位置容差 (cm):"))
+        self.spin_pos_tol = QtWidgets.QDoubleSpinBox()
+        self.spin_pos_tol.setRange(0.01, 5.0)
+        self.spin_pos_tol.setSingleStep(0.05)
+        self.spin_pos_tol.setDecimals(2)
+        self.spin_pos_tol.setValue(0.15)
+        tol_row.addWidget(self.spin_pos_tol)
+
+        tol_row.addWidget(QtWidgets.QLabel("旋转容差 (°):"))
+        self.spin_rot_tol = QtWidgets.QDoubleSpinBox()
+        self.spin_rot_tol.setRange(0.05, 10.0)
+        self.spin_rot_tol.setSingleStep(0.1)
+        self.spin_rot_tol.setDecimals(2)
+        self.spin_rot_tol.setValue(0.50)
+        tol_row.addWidget(self.spin_rot_tol)
+
+        self.btn_preset_tight = QtWidgets.QPushButton("高精")
+        self.btn_preset_std = QtWidgets.QPushButton("标准")
+        self.btn_preset_sparse = QtWidgets.QPushButton("极简")
+        for b in (self.btn_preset_tight, self.btn_preset_std, self.btn_preset_sparse):
+            b.setFixedWidth(42)
+            tol_row.addWidget(b)
+        bake_v.addLayout(tol_row)
+
+        opt_grid = QtWidgets.QGridLayout()
+        self.cb_upstream_keys = QtWidgets.QCheckBox("合并上游联动关键帧 (锁骨/脊柱/骨盆/重心)")
+        self.cb_upstream_keys.setChecked(True)
+        self.cb_fit_tangents = QtWidgets.QCheckBox("贝塞尔切线拟合 (帧间轨迹贴合原 IK)")
+        self.cb_fit_tangents.setChecked(True)
+        self.cb_euler_filter = QtWidgets.QCheckBox("欧拉滤镜防翻转 (Euler Filter)")
+        self.cb_euler_filter.setChecked(True)
+        self.cb_switch_fk = QtWidgets.QCheckBox("完成后自动切换 ikfk_switch 到 FK")
+        self.cb_switch_fk.setChecked(True)
+        self.cb_clear_ik = QtWidgets.QCheckBox("清除原 IK 在范围内的关键帧 (慎选)")
+        self.cb_clear_ik.setChecked(False)
+        self.cb_fast_ctx = QtWidgets.QCheckBox("极速隔离模式 (冻结视口/蒙皮 + 单遍四肢合并采样)")
+        self.cb_fast_ctx.setChecked(True)
+
+        opt_grid.addWidget(self.cb_upstream_keys, 0, 0, 1, 2)
+        opt_grid.addWidget(self.cb_fit_tangents, 1, 0)
+        opt_grid.addWidget(self.cb_euler_filter, 1, 1)
+        opt_grid.addWidget(self.cb_switch_fk, 2, 0)
+        opt_grid.addWidget(self.cb_clear_ik, 2, 1)
+        opt_grid.addWidget(self.cb_fast_ctx, 3, 0, 1, 2)
+        bake_v.addLayout(opt_grid)
+        root.addWidget(bake_grp)
+
+        # 5. Actions
+        action_row = QtWidgets.QHBoxLayout()
+        self.btn_bake = QtWidgets.QPushButton("执行 IK → FK 关键帧烘焙")
+        self.btn_bake.setObjectName("PrimaryButton")
+        self.btn_bake.setMinimumHeight(38)
+        action_row.addWidget(self.btn_bake, 2)
+        root.addLayout(action_row)
+
+        sub_action_row = QtWidgets.QHBoxLayout()
+        self.btn_snap_curr = QtWidgets.QPushButton("仅当前帧对齐测试")
+        self.btn_verify = QtWidgets.QPushButton("检测当前范围 FK vs IK 误差")
+        sub_action_row.addWidget(self.btn_snap_curr)
+        sub_action_row.addWidget(self.btn_verify)
+        root.addLayout(sub_action_row)
+
+        # Progress bar & log report
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(True)
+        self.progress.setFixedHeight(16)
+        root.addWidget(self.progress)
+
+        self.log_box = QtWidgets.QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setMinimumHeight(115)
+        self.log_box.setPlaceholderText("烘焙结果、生成关键帧数量占比与最大误差报告将显示在此...")
+        root.addWidget(self.log_box, 1)
+
+    def _apply_style(self) -> None:
+        self.setStyleSheet(
+            """
+            QDialog {
+                background-color: #2b2b2b;
+                color: #e6e6e6;
+                font-size: 12px;
+            }
+            QLabel#HeaderTitle {
+                font-size: 15px;
+                font-weight: bold;
+                color: #ffffff;
+            }
+            QLabel#HeaderSub {
+                font-size: 11px;
+                color: #9ea7b3;
+                margin-bottom: 2px;
+            }
+            QGroupBox {
+                border: 1px solid #444444;
+                border-radius: 6px;
+                margin-top: 8px;
+                padding: 8px 8px 8px 8px;
+                font-weight: bold;
+                color: #cfd8dc;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 4px;
+            }
+            QLabel#ModeBadge {
+                color: #90caf9;
+                font-weight: bold;
+                font-size: 11px;
+            }
+            QPushButton {
+                background-color: #3c3f41;
+                border: 1px solid #555555;
+                border-radius: 4px;
+                padding: 5px 10px;
+                color: #f0f0f0;
+            }
+            QPushButton:hover {
+                background-color: #4b4f52;
+            }
+            QPushButton#PrimaryButton {
+                background-color: #2d74da;
+                border: 1px solid #4a8ef0;
+                font-size: 13px;
+                font-weight: bold;
+                color: #ffffff;
+            }
+            QPushButton#PrimaryButton:hover {
+                background-color: #3b82e8;
+            }
+            QPushButton#PrimaryButton:pressed {
+                background-color: #225fb8;
+            }
+            QPlainTextEdit {
+                background-color: #1f1f1f;
+                border: 1px solid #444444;
+                border-radius: 4px;
+                color: #dcdcdc;
+                font-family: Consolas, "Microsoft YaHei UI", monospace;
+                font-size: 11px;
+            }
+            QProgressBar {
+                border: 1px solid #444444;
+                border-radius: 3px;
+                background-color: #1f1f1f;
+                text-align: center;
+                font-size: 10px;
+            }
+            QProgressBar::chunk {
+                background-color: #2d74da;
+            }
+            """
+        )
+
+    def _connect_signals(self) -> None:
+        self.btn_refresh.clicked.connect(self.refresh_scene_state)
+        self.btn_ns_from_sel.clicked.connect(self._on_namespace_from_selection)
+        self.ns_combo.currentIndexChanged.connect(self._update_limb_badges)
+
+        self.btn_sel_all_limbs.clicked.connect(self._on_select_all_limbs)
+        self.btn_sel_ik_limbs.clicked.connect(self._on_select_ik_limbs)
+        self.btn_sel_from_maya.clicked.connect(self._on_select_limbs_from_maya)
+
+        self.rb_time_full.toggled.connect(self._update_time_controls)
+        self.rb_time_highlight.toggled.connect(self._update_time_controls)
+        self.rb_time_custom.toggled.connect(self._update_time_controls)
+        self.btn_pull_range.clicked.connect(self._pull_time_slider_to_custom)
+
+        self.rb_mode_adaptive.toggled.connect(self._update_mode_controls)
+        self.rb_mode_strict.toggled.connect(self._update_mode_controls)
+        self.rb_mode_reduce.toggled.connect(self._update_mode_controls)
+
+        self.btn_preset_tight.clicked.connect(lambda: self._set_tol_preset(0.05, 0.25))
+        self.btn_preset_std.clicked.connect(lambda: self._set_tol_preset(0.15, 0.50))
+        self.btn_preset_sparse.clicked.connect(lambda: self._set_tol_preset(0.45, 1.20))
+
+        self.btn_bake.clicked.connect(self._on_bake_clicked)
+        self.btn_snap_curr.clicked.connect(self._on_snap_current_frame)
+        self.btn_verify.clicked.connect(self._on_verify_range)
+
+    # ------------------------------------------------------------------
+    # State Sync Helpers
+    # ------------------------------------------------------------------
+
+    def _log(self, text: str) -> None:
+        self.log_box.appendPlainText(text)
+        sb = self.log_box.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _current_namespace(self) -> str:
+        idx = self.ns_combo.currentIndex()
+        if idx < 0:
+            return ""
+        data = self.ns_combo.itemData(idx)
+        return "" if data is None else str(data)
+
+    def refresh_scene_state(self) -> None:
+        prev_ns = self._current_namespace()
+        namespaces = adapter.discover_lz_namespaces()
+
+        self.ns_combo.blockSignals(True)
+        self.ns_combo.clear()
+        if not namespaces:
+            self.ns_combo.addItem("(未检测到 LZ_RIG_Grp 角色)", "")
+        else:
+            for ns in namespaces:
+                label = ns.rstrip(":") if ns else "<Root 无命名空间>"
+                self.ns_combo.addItem(label, ns)
+            sel_ns = adapter.get_namespace_from_selection()
+            target_ns = sel_ns if sel_ns in namespaces else (prev_ns if prev_ns in namespaces else namespaces[0])
+            target_idx = self.ns_combo.findData(target_ns)
+            if target_idx >= 0:
+                self.ns_combo.setCurrentIndex(target_idx)
+        self.ns_combo.blockSignals(False)
+
+        pb_min, pb_max = adapter.get_playback_range()
+        self.rb_time_full.setText(f"整个时间滑块 ({pb_min:g} ~ {pb_max:g})")
+        self.spin_start.setValue(pb_min)
+        self.spin_end.setValue(pb_max)
+
+        self._update_limb_badges()
+        self._update_time_controls()
+        self._update_mode_controls()
+
+    def _update_limb_badges(self) -> None:
+        ns = self._current_namespace()
+        for key in adapter.LIMB_ORDER:
+            spec = adapter.build_limb_spec(ns, key)
+            cb = self._limb_checks[key]
+            lbl = self._limb_status_labels[key]
+            if spec is None:
+                cb.setEnabled(False)
+                cb.setChecked(False)
+                lbl.setText("[未找到]")
+                lbl.setStyleSheet("color: #777777;")
+            else:
+                cb.setEnabled(True)
+                mode = adapter.get_limb_current_mode(spec)
+                lbl.setText(f"[{mode}]")
+                if mode == "IK":
+                    lbl.setStyleSheet("color: #ffb74d; font-weight: bold;")
+                elif mode == "FK":
+                    lbl.setStyleSheet("color: #81c784; font-weight: bold;")
+                else:
+                    lbl.setStyleSheet("color: #90caf9; font-weight: bold;")
+
+    def _update_time_controls(self) -> None:
+        is_custom = self.rb_time_custom.isChecked()
+        self.spin_start.setEnabled(is_custom)
+        self.spin_end.setEnabled(is_custom)
+        self.btn_pull_range.setEnabled(is_custom)
+
+    def _update_mode_controls(self) -> None:
+        is_strict = self.rb_mode_strict.isChecked()
+        for w in (
+            self.spin_pos_tol,
+            self.spin_rot_tol,
+            self.btn_preset_tight,
+            self.btn_preset_std,
+            self.btn_preset_sparse,
+        ):
+            w.setEnabled(not is_strict)
+        self.cb_upstream_keys.setEnabled(not self.rb_mode_reduce.isChecked())
+
+    def _set_tol_preset(self, pos_cm: float, rot_deg: float) -> None:
+        self.spin_pos_tol.setValue(pos_cm)
+        self.spin_rot_tol.setValue(rot_deg)
+
+    def _pull_time_slider_to_custom(self) -> None:
+        hl = adapter.get_time_slider_selection_range()
+        s, e = hl if hl is not None else adapter.get_playback_range()
+        self.spin_start.setValue(s)
+        self.spin_end.setValue(e)
+
+    def _on_namespace_from_selection(self) -> None:
+        ns = adapter.get_namespace_from_selection()
+        if ns is None:
+            self._log("[提示] 当前选中对象不属于已知 LZ_RIG_Grp 角色。")
+            return
+        idx = self.ns_combo.findData(ns)
+        if idx >= 0:
+            self.ns_combo.setCurrentIndex(idx)
+            self._log(f"[角色] 已切换到命名空间: {ns.rstrip(':') or '<Root>'}")
+
+    def _on_select_all_limbs(self) -> None:
+        for cb in self._limb_checks.values():
+            if cb.isEnabled():
+                cb.setChecked(True)
+
+    def _on_select_ik_limbs(self) -> None:
+        ns = self._current_namespace()
+        for key, cb in self._limb_checks.items():
+            if not cb.isEnabled():
+                continue
+            spec = adapter.build_limb_spec(ns, key)
+            cb.setChecked(spec is not None and adapter.get_limb_current_mode(spec) != "FK")
+
+    def _on_select_limbs_from_maya(self) -> None:
+        ns = self._current_namespace()
+        detected = adapter.detect_limbs_from_selection(ns)
+        if not detected:
+            self._log("[提示] 未从当前选中识别出四肢控制器。")
+            return
+        for key, cb in self._limb_checks.items():
+            if cb.isEnabled():
+                cb.setChecked(key in detected)
+        self._log(f"[选择] 已识别肢体: {', '.join(adapter.LIMB_LABELS[k] for k in detected)}")
+
+    def _resolve_time_range(self) -> Optional[tuple[float, float]]:
+        if self.rb_time_full.isChecked():
+            return adapter.get_playback_range()
+        if self.rb_time_highlight.isChecked():
+            hl = adapter.get_time_slider_selection_range()
+            if hl is None:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "未检测到时间滑块选区",
+                    "请先在 Maya 时间滑块上按住 Shift 拖选红色帧区间，或改用【整个时间滑块】/【自定义起止帧】。",
+                )
+                return None
+            return hl
+        s = float(self.spin_start.value())
+        e = float(self.spin_end.value())
+        return (min(s, e), max(s, e))
+
+    def _selected_specs(self) -> List[adapter.LimbSpec]:
+        ns = self._current_namespace()
+        specs: List[adapter.LimbSpec] = []
+        for key in adapter.LIMB_ORDER:
+            cb = self._limb_checks[key]
+            if cb.isEnabled() and cb.isChecked():
+                spec = adapter.build_limb_spec(ns, key)
+                if spec is not None:
+                    specs.append(spec)
+        return specs
+
+    # ------------------------------------------------------------------
+    # Execution Handlers
+    # ------------------------------------------------------------------
+
+    def _on_snap_current_frame(self) -> None:
+        specs = self._selected_specs()
+        if not specs:
+            self._log("[提示] 请先勾选至少一个有效肢体。")
+            return
+        curr_t = cmds.currentTime(q=True)
+        self._log(f"--- 当前帧 ({curr_t:g}) 单帧对齐测试 ---")
+        for spec in specs:
+            try:
+                p_err, r_err = adapter.snap_limb_single_frame(
+                    spec,
+                    switch_to_fk=self.cb_switch_fk.isChecked(),
+                    match_toe=self.cb_match_toe.isChecked(),
+                    match_stretch=self.cb_match_stretch.isChecked(),
+                )
+                self._log(f"[{spec.label}] 对齐完成 | 末端位置误差: {p_err:.4f} cm | 最大旋转误差: {r_err:.4f}°")
+            except Exception as exc:
+                self._log(f"[错误] {spec.label}: {exc}")
+                traceback.print_exc()
+        self._update_limb_badges()
+
+    def _on_verify_range(self) -> None:
+        specs = self._selected_specs()
+        rng = self._resolve_time_range()
+        if not specs or rng is None:
+            return
+        s, e = rng
+        self._log(f"--- 误差检测 ({s:g} ~ {e:g}) ---")
+        for spec in specs:
+            try:
+                max_p, max_r, worst_t, fk_cnt, ms = adapter.verify_limb_error_over_range(
+                    spec,
+                    s,
+                    e,
+                    fast_eval_isolation=self.cb_fast_ctx.isChecked(),
+                )
+                total = int(round(e - s)) + 1
+                ratio = (100.0 * fk_cnt / max(total, 1))
+                self._log(
+                    f"[{spec.label}] FK关键帧: {fk_cnt}/{total} ({ratio:.1f}%) | "
+                    f"最大位置差: {max_p:.4f} cm (帧 {worst_t:g}) | 最大旋转差: {max_r:.3f}° | 耗时: {ms:.0f} ms"
+                )
+            except Exception as exc:
+                self._log(f"[错误] {spec.label}: {exc}")
+
+    def _on_bake_clicked(self) -> None:
+        specs = self._selected_specs()
+        if not specs:
+            QtWidgets.QMessageBox.information(self, "提示", "请先勾选至少一个要转换的肢体。")
+            return
+
+        rng = self._resolve_time_range()
+        if rng is None:
+            return
+        start_f, end_f = rng
+
+        if self.rb_mode_strict.isChecked():
+            mode = adapter.MODE_STRICT
+        elif self.rb_mode_reduce.isChecked():
+            mode = adapter.MODE_REDUCE
+        else:
+            mode = adapter.MODE_ADAPTIVE
+
+        config = adapter.BakeConfig(
+            start_frame=start_f,
+            end_frame=end_f,
+            mode=mode,
+            include_upstream_keys=self.cb_upstream_keys.isChecked(),
+            match_toe=self.cb_match_toe.isChecked(),
+            match_stretch=self.cb_match_stretch.isChecked(),
+            fit_tangents=self.cb_fit_tangents.isChecked(),
+            euler_filter=self.cb_euler_filter.isChecked(),
+            switch_to_fk=self.cb_switch_fk.isChecked(),
+            clear_ik_keys=self.cb_clear_ik.isChecked(),
+            pos_tolerance_cm=float(self.spin_pos_tol.value()),
+            rot_tolerance_deg=float(self.spin_rot_tol.value()),
+            fast_eval_isolation=self.cb_fast_ctx.isChecked(),
+        )
+
+        self.progress.setValue(0)
+        self._log(f"=== 开始 IK → FK 关键帧烘焙 ({start_f:g} ~ {end_f:g} | 模式: {mode} | 共 {len(specs)} 肢体) ===")
+        QtWidgets.QApplication.processEvents()
+
+        import time as _time
+
+        t0_all = _time.perf_counter()
+        try:
+            def _cb(msg: str, pct: int) -> None:
+                self.progress.setValue(min(99, max(0, int(pct))))
+                self.progress.setFormat(f"{msg} (%p%)")
+                # Repaint progress bar directly without processEvents() re-entry while ogs(pause=True)!
+                self.progress.repaint()
+
+            reports = adapter.bake_limbs_batch(specs, config, progress_cb=_cb)
+            total_ms = (_time.perf_counter() - t0_all) * 1000.0
+            for report in reports:
+                pct = 100.0 * report.baked_key_count / max(report.total_frames, 1)
+                self._log(
+                    f"[{report.limb_label}] 总帧 {report.total_frames} → 生成关键帧 {report.baked_key_count} 帧 ({pct:.1f}%)"
+                    f" | 源关键帧 {report.source_key_count} 帧"
+                    f" | 最大位置误差 {report.max_end_pos_err_cm:.3f} cm (帧 {report.worst_frame:g})"
+                    f" | 最大旋转误差 {report.max_rot_err_deg:.2f}°"
+                )
+                for note in report.notes:
+                    self._log(f"   * {note}")
+            self._log(f"=== 全部完成！总耗时: {total_ms:.0f} ms ({total_ms/1000.0:.2f}s) | 支持 Ctrl+Z 一步撤销 ===")
+        except Exception as exc:
+            self._log(f"[错误] 烘焙中断: {exc}")
+            traceback.print_exc()
+            QtWidgets.QMessageBox.critical(self, "烘焙失败", f"执行过程中出现错误：\n{exc}")
+        finally:
+            self.progress.setValue(100)
+            self.progress.setFormat("完成 (%p%)")
+            self._update_limb_badges()
+
+
+def show() -> LZIkToFkWindow:
+    """Open or raise the single-instance IK-to-FK tool window inside Maya."""
+    global _WINDOW_INSTANCE
+
+    # Close any existing Maya dialog with the same objectName
+    for widget in QtWidgets.QApplication.topLevelWidgets():
+        if widget.objectName() == WINDOW_OBJECT_NAME:
+            widget.close()
+            widget.deleteLater()
+
+    win = LZIkToFkWindow(parent=_maya_main_window())
+    win.show()
+    win.raise_()
+    win.activateWindow()
+    _WINDOW_INSTANCE = win
+    return win

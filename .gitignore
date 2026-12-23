@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.lnk
+.DS_Store
+Thumbs.db
+*.zip
+*.rar
+*.7z
+user_prefs.json
+.codegraph/
+.vscode/
+.idea/
