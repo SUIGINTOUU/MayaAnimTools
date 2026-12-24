@@ -34,7 +34,7 @@ import maya.api.OpenMaya as om2
 import maya.cmds as cmds
 import maya.mel as mel
 
-from . import ik_fk_math
+from . import fk_to_ik_solver, ik_fk_math, rig_profiles
 
 
 # ---------------------------------------------------------------------------
@@ -80,6 +80,7 @@ class LimbSpec:
     toe_ik_loc: Optional[str] = None
     ik_value: float = 1.0
     fk_value: float = 0.0
+    rig_profile: str = "lz_rig"
 
 
 @dataclass
@@ -298,7 +299,7 @@ def _split_namespace(node_name: str) -> str:
 
 
 def discover_lz_namespaces() -> List[str]:
-    """Find all namespaces (or '' for root) containing LZ_RIG_Grp limbs."""
+    """Find all namespaces (or '' for root) containing supported IK/FK rigs."""
     found = set()
     for pattern in (
         "*:*_upperarm_switch_ctrl",
@@ -308,6 +309,7 @@ def discover_lz_namespaces() -> List[str]:
     ):
         for node in cmds.ls(pattern, type="transform") or []:
             found.add(_split_namespace(node))
+    found.update(rig_profiles.discover_extra_namespaces())
     return sorted(found)
 
 
@@ -335,6 +337,8 @@ def detect_limbs_from_selection(namespace: str) -> List[str]:
             limbs.add(f"{side}_arm")
         elif any(tok in low for tok in ("thigh", "calf", "foot", "toe")):
             limbs.add(f"{side}_leg")
+    if not limbs:
+        return rig_profiles.detect_limbs_from_selection_extra(namespace)
     return [k for k in LIMB_ORDER if k in limbs]
 
 
@@ -448,14 +452,14 @@ def build_limb_spec(namespace: str, limb_key: str) -> Optional[LimbSpec]:
 
     required = [switch_ctrl] + fk_ctrls + ik_joints + fk_joints + drv_joints
     if not all(cmds.objExists(n) for n in required):
-        return None
+        return rig_profiles.build_extra_limb_spec(ns, limb_key, LimbSpec, LIMB_LABELS[limb_key])
 
     switch_attr = "ikfk_switch"
     if not cmds.attributeQuery(switch_attr, node=switch_ctrl, exists=True):
         ud = cmds.listAttr(switch_ctrl, ud=True) or []
         cand = next((a for a in ud if "ik" in a.lower() and "fk" in a.lower()), None)
         if not cand:
-            return None
+            return rig_profiles.build_extra_limb_spec(ns, limb_key, LimbSpec, LIMB_LABELS[limb_key])
         switch_attr = cand
 
     ik_val, fk_val = _detect_ik_fk_values(
@@ -497,6 +501,30 @@ def get_limb_current_mode(spec: LimbSpec, time_val: Optional[float] = None) -> s
     if abs(val - spec.fk_value) < 1e-3:
         return "FK"
     return f"BLEND ({val:.2f})"
+
+
+def get_switch_attr_range(spec: LimbSpec) -> Tuple[float, float, float, bool]:
+    """Return (min_val, max_val, step, is_enum) for the limb's switch attribute."""
+    return rig_profiles.detect_switch_attr_range(spec.switch_ctrl, spec.switch_attr)
+
+
+def set_switch_value_quick(spec: LimbSpec, value: float, key_current_frame: bool = False) -> bool:
+    """
+    Quickly set the limb's IK/FK switch attribute to `value`.
+    When `key_current_frame=True`, writes ONLY a single key at `currentTime`
+    (zero extra t-1/t+1 frames) and respects AnimLayers.
+    """
+    plug = f"{spec.switch_ctrl}.{spec.switch_attr}"
+    if not cmds.objExists(plug):
+        return False
+    if not cmds.getAttr(plug, settable=True) or cmds.getAttr(plug, lock=True):
+        return False
+    curr_t = float(cmds.currentTime(q=True))
+    cmds.setAttr(plug, float(value))
+    if key_current_frame:
+        write_plug, _ = _resolve_anim_layer_write_plan(plug)
+        cmds.setKeyframe(write_plug, time=(curr_t, curr_t), value=float(value))
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -915,8 +943,9 @@ def collect_source_keyframes(
     start_frame: float,
     end_frame: float,
     include_upstream: bool = True,
+    direction: str = "ik2fk",
 ) -> List[float]:
-    nodes = list(spec.ik_ctrls) + [spec.switch_ctrl]
+    nodes = list(spec.fk_ctrls if direction == "fk2ik" else spec.ik_ctrls) + [spec.switch_ctrl]
     if include_upstream:
         nodes.extend(spec.upstream_ctrls)
     if spec.toe_ctrl and cmds.objExists(spec.toe_ctrl):
@@ -1183,19 +1212,30 @@ def _write_sparse_channel_keys(
     return curve
 
 
-def _apply_ikfk_switch_range(spec: LimbSpec, start_frame: float, end_frame: float) -> None:
+def _apply_ikfk_switch_range(
+    spec: LimbSpec,
+    start_frame: float,
+    end_frame: float,
+    target_value: Optional[float] = None,
+) -> None:
     plug = f"{spec.switch_ctrl}.{spec.switch_attr}"
     if not cmds.getAttr(plug, settable=True) or cmds.getAttr(plug, lock=True):
         return
 
+    val = spec.fk_value if target_value is None else float(target_value)
     write_plug, neutralize_list = _resolve_anim_layer_write_plan(plug)
     for layer_plug, neutral_val in neutralize_list:
         _neutralize_layer_plug_range(layer_plug, start_frame, end_frame, neutral_val)
 
-    pb_min, pb_max = get_playback_range()
+    # Single-frame switch: ONLY write a single clean key at start_frame (zero t-1/t+1 junk!)
+    if abs(end_frame - start_frame) < 1e-4:
+        cmds.setKeyframe(write_plug, time=(start_frame, start_frame), value=val)
+        cmds.keyTangent(write_plug, edit=True, time=(start_frame, start_frame), outTangentType="step")
+        return
+
     all_keys = cmds.keyframe(write_plug, q=True, tc=True) or []
-    has_before = any(t < start_frame - 1e-4 for t in all_keys) or (start_frame > pb_min + 1e-4)
-    has_after = any(t > end_frame + 1e-4 for t in all_keys) or (end_frame < pb_max - 1e-4)
+    has_before = any(t < start_frame - 1e-4 for t in all_keys)
+    has_after = any(t > end_frame + 1e-4 for t in all_keys)
 
     val_before = float(cmds.getAttr(write_plug, time=start_frame - 1.0)) if has_before else None
     val_after = float(cmds.getAttr(write_plug, time=end_frame + 1.0)) if has_after else None
@@ -1204,15 +1244,15 @@ def _apply_ikfk_switch_range(spec: LimbSpec, start_frame: float, end_frame: floa
     if in_range:
         cmds.cutKey(write_plug, time=(start_frame, end_frame), clear=True)
 
-    if has_before and val_before is not None and abs(val_before - spec.fk_value) > 1e-4:
+    if has_before and val_before is not None and abs(val_before - val) > 1e-4:
         cmds.setKeyframe(write_plug, time=(start_frame - 1.0, start_frame - 1.0), value=val_before)
         cmds.keyTangent(write_plug, edit=True, time=(start_frame - 1.0, start_frame - 1.0), outTangentType="step")
 
-    cmds.setKeyframe(write_plug, time=(start_frame, start_frame), value=spec.fk_value)
+    cmds.setKeyframe(write_plug, time=(start_frame, start_frame), value=val)
     cmds.keyTangent(write_plug, edit=True, time=(start_frame, start_frame), outTangentType="step")
 
-    if has_after and val_after is not None and abs(val_after - spec.fk_value) > 1e-4:
-        cmds.setKeyframe(write_plug, time=(end_frame, end_frame), value=spec.fk_value)
+    if has_after and val_after is not None and abs(val_after - val) > 1e-4:
+        cmds.setKeyframe(write_plug, time=(end_frame, end_frame), value=val)
         cmds.keyTangent(write_plug, edit=True, time=(end_frame, end_frame), outTangentType="step")
         cmds.setKeyframe(write_plug, time=(end_frame + 1.0, end_frame + 1.0), value=val_after)
         cmds.keyTangent(write_plug, edit=True, time=(end_frame + 1.0, end_frame + 1.0), outTangentType="step")
@@ -1238,8 +1278,14 @@ def snap_limb_single_frame(
     match_toe: bool = True,
     match_stretch: bool = True,
     source_mode: str = "auto",
+    key_current_frame: bool = True,
 ) -> Tuple[float, float]:
-    """Snap a single limb from IK (or current DRV) to FK at the current frame."""
+    """
+    Snap a single limb from IK (or current DRV) to FK at the current frame.
+    When `key_current_frame=True`, writes ONLY a single clean key at `currentTime`
+    (zero extra t-1/t+1 frames) and respects AnimLayers.
+    """
+    curr_t = float(cmds.currentTime(q=True))
     cmds.undoInfo(openChunk=True, chunkName=f"LZ_IK2FK_Snap_{spec.key}")
     try:
         metas, stretch_specs, _ = _measure_stretch_specs_and_chain_meta(spec, match_stretch)
@@ -1249,51 +1295,73 @@ def snap_limb_single_frame(
         target_mats = [_get_world_matrix(j) for j in src_joints]
         toe_target_mat = None
         toe_meta = None
-        if match_toe and switch_to_fk and spec.toe_ctrl and spec.toe_jnt and cmds.objExists(spec.toe_jnt):
+        if match_toe and spec.toe_ctrl and spec.toe_jnt and cmds.objExists(spec.toe_jnt):
             toe_target_mat = _get_world_matrix(spec.toe_jnt)
             toe_meta = _build_single_ctrl_meta(spec.toe_ctrl, spec.toe_jnt)
 
-        # 1) Match FK stretch first
-        root_scale = sum(abs(v) for v in om2.MTransformationMatrix(_get_parent_world_matrix(spec.fk_ctrls[0])).scale(om2.MSpace.kWorld)) / 3.0
-        if root_scale < 1e-6:
-            root_scale = 1.0
-        for s_idx, ctrl, s_attr, def_val, rest_len, clamps_below in stretch_specs:
-            tgt_len = (_world_pos(target_mats[s_idx + 1]) - _world_pos(target_mats[s_idx])).length()
-            ratio = tgt_len / (rest_len * root_scale)
-            if clamps_below:
-                ratio = max(1.0, ratio)
-            s_val = (ratio - 1.0) if abs(def_val) < 1e-6 else (def_val * ratio)
-            cmds.setAttr(f"{ctrl}.{s_attr}", s_val)
+        def _apply_val(plug: str, val: float) -> None:
+            cmds.setAttr(plug, val)
+            if key_current_frame:
+                write_plug, _ = _resolve_anim_layer_write_plan(plug)
+                cmds.setKeyframe(write_plug, time=(curr_t, curr_t), value=float(val))
 
-        # 2) Solve parent -> child FK rotations (exact signed O(3) handles *_ctrlneg!)
-        for meta, tmat in zip(metas, target_mats):
-            desired = meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(tmat)
-            parent_wm = _get_parent_world_matrix(meta.node)
-            deg, _ = _solve_local_euler_from_parent(meta, parent_wm, desired)
-            for axis, val in zip(("rotateX", "rotateY", "rotateZ"), deg):
-                if _is_attr_free(meta.node, axis):
-                    cmds.setAttr(f"{meta.node}.{axis}", val)
+        # Temporarily suppress AutoKey so only explicitly targeted plugs are keyed at curr_t
+        autokey_was_on = False
+        try:
+            autokey_was_on = bool(cmds.autoKeyframe(q=True, state=True))
+            if autokey_was_on:
+                cmds.autoKeyframe(edit=True, state=False)
+        except Exception:
+            autokey_was_on = False
 
-        # 3) Match end hand scale if keyable & unlocked
-        if spec.key.endswith("_arm") and spec.ik_ctrls:
-            for axis in ("scaleX", "scaleY", "scaleZ"):
-                if _is_attr_free(spec.fk_ctrls[-1], axis) and cmds.objExists(f"{spec.ik_ctrls[0]}.{axis}"):
-                    cmds.setAttr(f"{spec.fk_ctrls[-1]}.{axis}", cmds.getAttr(f"{spec.ik_ctrls[0]}.{axis}"))
+        try:
+            # 1) Match FK stretch first
+            root_scale = sum(abs(v) for v in om2.MTransformationMatrix(_get_parent_world_matrix(spec.fk_ctrls[0])).scale(om2.MSpace.kWorld)) / 3.0
+            if root_scale < 1e-6:
+                root_scale = 1.0
+            for s_idx, ctrl, s_attr, def_val, rest_len, clamps_below in stretch_specs:
+                tgt_len = (_world_pos(target_mats[s_idx + 1]) - _world_pos(target_mats[s_idx])).length()
+                ratio = tgt_len / (rest_len * root_scale)
+                if clamps_below:
+                    ratio = max(1.0, ratio)
+                s_val = (ratio - 1.0) if abs(def_val) < 1e-6 else (def_val * ratio)
+                _apply_val(f"{ctrl}.{s_attr}", s_val)
 
-        # 4) Switch to FK
-        if switch_to_fk:
-            plug = f"{spec.switch_ctrl}.{spec.switch_attr}"
-            if cmds.getAttr(plug, settable=True) and not cmds.getAttr(plug, lock=True):
-                cmds.setAttr(plug, spec.fk_value)
+            # 2) Solve parent -> child FK rotations (exact signed O(3) handles *_ctrlneg!)
+            for meta, tmat in zip(metas, target_mats):
+                desired = meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(tmat)
+                parent_wm = _get_parent_world_matrix(meta.node)
+                deg, _ = _solve_local_euler_from_parent(meta, parent_wm, desired)
+                for axis, val in zip(("rotateX", "rotateY", "rotateZ"), deg):
+                    if _is_attr_free(meta.node, axis):
+                        _apply_val(f"{meta.node}.{axis}", val)
 
-        # 5) Match toe in FK space
-        if toe_meta is not None and toe_target_mat is not None:
-            desired_toe = toe_meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(toe_target_mat)
-            toe_parent_wm = _get_parent_world_matrix(toe_meta.node)
-            tdeg, _ = _solve_local_euler_from_parent(toe_meta, toe_parent_wm, desired_toe)
-            for axis, val in zip(("rotateX", "rotateY", "rotateZ"), tdeg):
-                if _is_attr_free(toe_meta.node, axis):
-                    cmds.setAttr(f"{toe_meta.node}.{axis}", val)
+            # 3) Match end hand scale if keyable & unlocked
+            if spec.key.endswith("_arm") and spec.ik_ctrls:
+                for axis in ("scaleX", "scaleY", "scaleZ"):
+                    if _is_attr_free(spec.fk_ctrls[-1], axis) and cmds.objExists(f"{spec.ik_ctrls[0]}.{axis}"):
+                        _apply_val(f"{spec.fk_ctrls[-1]}.{axis}", float(cmds.getAttr(f"{spec.ik_ctrls[0]}.{axis}")))
+
+            # 4) Switch to FK (single clean key at curr_t when requested)
+            if switch_to_fk:
+                plug = f"{spec.switch_ctrl}.{spec.switch_attr}"
+                if cmds.getAttr(plug, settable=True) and not cmds.getAttr(plug, lock=True):
+                    _apply_val(plug, spec.fk_value)
+
+            # 5) Match toe in FK space
+            if toe_meta is not None and toe_target_mat is not None:
+                desired_toe = toe_meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(toe_target_mat)
+                toe_parent_wm = _get_parent_world_matrix(toe_meta.node)
+                tdeg, _ = _solve_local_euler_from_parent(toe_meta, toe_parent_wm, desired_toe)
+                for axis, val in zip(("rotateX", "rotateY", "rotateZ"), tdeg):
+                    if _is_attr_free(toe_meta.node, axis):
+                        _apply_val(f"{toe_meta.node}.{axis}", val)
+        finally:
+            if autokey_was_on:
+                try:
+                    cmds.autoKeyframe(edit=True, state=True)
+                except Exception:
+                    pass
 
         fk_end_m = _get_world_matrix(spec.fk_joints[-1])
         pos_err = (_world_pos(fk_end_m) - _world_pos(target_mats[-1])).length()
@@ -1303,6 +1371,39 @@ def snap_limb_single_frame(
         return pos_err, rot_err
     finally:
         cmds.undoInfo(closeChunk=True)
+
+
+def snap_limb_fk_to_ik(
+    spec: LimbSpec,
+    switch_to_ik: bool = True,
+    key_current_frame: bool = True,
+) -> Tuple[float, float]:
+    """Snap a single limb from FK -> IK at the current frame."""
+    return fk_to_ik_solver.snap_limb_fk_to_ik_single_frame(
+        spec,
+        switch_to_ik=switch_to_ik,
+        key_current_frame=key_current_frame,
+        resolve_anim_layer_fn=_resolve_anim_layer_write_plan,
+    )
+
+
+def bake_limbs_fk_to_ik_batch(
+    specs: Sequence[LimbSpec],
+    config: BakeConfig,
+    progress_cb: Optional[Callable[[str, int], None]] = None,
+) -> List[LimbBakeReport]:
+    """Bake one or multiple limbs from FK -> IK with sparse keyframes."""
+    return fk_to_ik_solver.bake_limbs_fk_to_ik_batch(
+        specs,
+        config,
+        report_cls=LimbBakeReport,
+        fast_eval_ctx=_fast_maya_eval_context,
+        collect_src_keys_fn=collect_source_keyframes,
+        build_sample_times_fn=build_sample_times,
+        write_sparse_keys_fn=_write_sparse_channel_keys,
+        apply_switch_range_fn=_apply_ikfk_switch_range,
+        progress_cb=progress_cb,
+    )
 
 
 # ---------------------------------------------------------------------------

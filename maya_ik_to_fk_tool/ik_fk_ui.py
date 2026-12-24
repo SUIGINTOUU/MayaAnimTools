@@ -18,10 +18,10 @@ except ImportError:  # Fallback for older Maya versions
     from PySide2 import QtCore, QtGui, QtWidgets
     from shiboken2 import wrapInstance
 
-from . import lz_rig_adapter as adapter
+from . import generic_rig_discovery, lz_rig_adapter as adapter, rig_profiles
 
 WINDOW_OBJECT_NAME = "LZ_IK2FK_KeyframesOnly_Window"
-WINDOW_TITLE = "LZ_RIG IK → FK 关键帧烘焙工具 (Maya 2027)"
+WINDOW_TITLE = "Maya IK ⇄ FK 关键帧烘焙与快捷切换工具 (2022–2027)"
 
 _WINDOW_INSTANCE: Optional["LZIkToFkWindow"] = None
 
@@ -51,11 +51,15 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         self.setObjectName(WINDOW_OBJECT_NAME)
         self.setWindowTitle(WINDOW_TITLE)
         self.setWindowFlags(self.windowFlags() | _qt_window_flag())
-        self.setMinimumWidth(470)
-        self.resize(500, 680)
+        self.setMinimumWidth(520)
+        self.resize(560, 760)
 
         self._limb_checks: Dict[str, QtWidgets.QCheckBox] = {}
         self._limb_status_labels: Dict[str, QtWidgets.QLabel] = {}
+        self._limb_switch_spins: Dict[str, QtWidgets.QDoubleSpinBox] = {}
+        self._limb_btn_ik: Dict[str, QtWidgets.QPushButton] = {}
+        self._limb_btn_fk: Dict[str, QtWidgets.QPushButton] = {}
+        self._limb_btn_sel: Dict[str, QtWidgets.QPushButton] = {}
 
         self._build_ui()
         self._apply_style()
@@ -71,46 +75,97 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
-        # Header
-        header = QtWidgets.QLabel("IK → FK 仅关键帧保真烘焙工具")
+        # Header + Direction Switch
+        header_row = QtWidgets.QHBoxLayout()
+        title_col = QtWidgets.QVBoxLayout()
+        header = QtWidgets.QLabel("IK ⇄ FK 仅关键帧保真烘焙工具")
         header.setObjectName("HeaderTitle")
-        subtitle = QtWidgets.QLabel("适配 LZ_RIG_Grp 引用角色 · 拒绝满帧密烘 · 贝塞尔切线拟合 + 精度校验")
+        subtitle = QtWidgets.QLabel("支持 LZ_RIG / AdvancedSkeleton / mGear / 通用绑定 · 单帧纯净 K 帧 · 快捷数值开关")
         subtitle.setObjectName("HeaderSub")
-        root.addWidget(header)
-        root.addWidget(subtitle)
+        title_col.addWidget(header)
+        title_col.addWidget(subtitle)
+        header_row.addLayout(title_col, 1)
+
+        dir_box = QtWidgets.QWidget()
+        dir_lay = QtWidgets.QHBoxLayout(dir_box)
+        dir_lay.setContentsMargins(0, 0, 0, 0)
+        dir_lay.setSpacing(6)
+        self.rb_dir_ik2fk = QtWidgets.QRadioButton("IK → FK")
+        self.rb_dir_fk2ik = QtWidgets.QRadioButton("FK → IK")
+        self.rb_dir_ik2fk.setChecked(True)
+        self.rb_dir_ik2fk.setToolTip("将 IK 动画（或当前驱动骨）精确转换为稀疏 FK 关键帧")
+        self.rb_dir_fk2ik.setToolTip("将 FK 动画精确转换为 IK 控制器与极向量稀疏关键帧")
+        dir_lay.addWidget(self.rb_dir_ik2fk)
+        dir_lay.addWidget(self.rb_dir_fk2ik)
+        header_row.addWidget(dir_box)
+        root.addLayout(header_row)
 
         # 1. Character / Namespace Group
         char_grp = QtWidgets.QGroupBox("1. 目标角色 (Namespace)")
         char_lay = QtWidgets.QHBoxLayout(char_grp)
         self.ns_combo = QtWidgets.QComboBox()
         self.ns_combo.setMinimumHeight(26)
+        self.ns_combo.setToolTip("选择场景中识别到的角色命名空间")
+        self.lbl_rig_profile = QtWidgets.QLabel("--")
+        self.lbl_rig_profile.setObjectName("ModeBadge")
+        self.lbl_rig_profile.setToolTip("当前识别到的绑定规范类型")
         self.btn_ns_from_sel = QtWidgets.QPushButton("从选中获取")
+        self.btn_ns_from_sel.setToolTip("从当前 Maya 选中对象读取对应角色命名空间")
         self.btn_refresh = QtWidgets.QPushButton("刷新")
         self.btn_refresh.setFixedWidth(58)
+        self.btn_refresh.setToolTip("重新扫描场景角色、绑定类型与当前开关数值")
         char_lay.addWidget(self.ns_combo, 1)
+        char_lay.addWidget(self.lbl_rig_profile)
         char_lay.addWidget(self.btn_ns_from_sel)
         char_lay.addWidget(self.btn_refresh)
         root.addWidget(char_grp)
 
-        # 2. Limbs Group
-        limb_grp = QtWidgets.QGroupBox("2. 转换肢体")
+        # 2. Limbs + Quick IK/FK Switch Group
+        limb_grp = QtWidgets.QGroupBox("2. 转换肢体与快捷 IK/FK 开关（实时数值）")
         limb_v = QtWidgets.QVBoxLayout(limb_grp)
         limb_grid = QtWidgets.QGridLayout()
-        limb_grid.setHorizontalSpacing(14)
+        limb_grid.setHorizontalSpacing(8)
         limb_grid.setVerticalSpacing(6)
 
-        for idx, key in enumerate(adapter.LIMB_ORDER):
-            row = idx // 2
-            col = (idx % 2) * 2
+        for row, key in enumerate(adapter.LIMB_ORDER):
             cb = QtWidgets.QCheckBox(adapter.LIMB_LABELS[key])
             cb.setChecked(True)
+            cb.setToolTip(f"勾选后参与转换或单帧对齐：{adapter.LIMB_LABELS[key]}")
             st = QtWidgets.QLabel("--")
             st.setObjectName("ModeBadge")
+            st.setFixedWidth(82)
             st.setAlignment(_qt_align_right() | _qt_align_vcenter())
+
+            spin = QtWidgets.QDoubleSpinBox()
+            spin.setRange(0.0, 10.0)
+            spin.setSingleStep(0.1)
+            spin.setDecimals(2)
+            spin.setFixedWidth(68)
+            spin.setToolTip("实时修改该肢体 IK/FK 开关数值（支持手动输入或滚轮微调）")
+
+            b_ik = QtWidgets.QPushButton("IK")
+            b_fk = QtWidgets.QPushButton("FK")
+            b_sel = QtWidgets.QPushButton("选开关")
+            b_ik.setFixedWidth(36)
+            b_fk.setFixedWidth(36)
+            b_sel.setFixedWidth(52)
+            b_ik.setToolTip("快捷将该肢体开关切到 IK 数值")
+            b_fk.setToolTip("快捷将该肢体开关切到 FK 数值")
+            b_sel.setToolTip("在 Maya 中直接选中该肢体的 IK/FK 开关控制器")
+
             self._limb_checks[key] = cb
             self._limb_status_labels[key] = st
-            limb_grid.addWidget(cb, row, col)
-            limb_grid.addWidget(st, row, col + 1)
+            self._limb_switch_spins[key] = spin
+            self._limb_btn_ik[key] = b_ik
+            self._limb_btn_fk[key] = b_fk
+            self._limb_btn_sel[key] = b_sel
+
+            limb_grid.addWidget(cb, row, 0)
+            limb_grid.addWidget(st, row, 1)
+            limb_grid.addWidget(spin, row, 2)
+            limb_grid.addWidget(b_ik, row, 3)
+            limb_grid.addWidget(b_fk, row, 4)
+            limb_grid.addWidget(b_sel, row, 5)
 
         limb_v.addLayout(limb_grid)
 
@@ -118,18 +173,22 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         self.btn_sel_all_limbs = QtWidgets.QPushButton("全选四肢")
         self.btn_sel_ik_limbs = QtWidgets.QPushButton("仅选当前 IK 肢体")
         self.btn_sel_from_maya = QtWidgets.QPushButton("按当前选中识别")
+        self.cb_quick_key_curr = QtWidgets.QCheckBox("快捷切换仅在当前帧 K 帧")
+        self.cb_quick_key_curr.setChecked(True)
+        self.cb_quick_key_curr.setToolTip("勾选后点击快捷开关或修改数值时，仅在当前帧写入 1 个关键帧（不会产生前后多余帧）")
         quick_row.addWidget(self.btn_sel_all_limbs)
         quick_row.addWidget(self.btn_sel_ik_limbs)
         quick_row.addWidget(self.btn_sel_from_maya)
         limb_v.addLayout(quick_row)
 
         extra_row = QtWidgets.QHBoxLayout()
-        self.cb_match_toe = QtWidgets.QCheckBox("腿部同步匹配脚趾 (toe0_ctrl)")
+        self.cb_match_toe = QtWidgets.QCheckBox("腿部同步匹配脚趾")
         self.cb_match_toe.setChecked(True)
         self.cb_match_stretch = QtWidgets.QCheckBox("同步匹配拉伸 (Stretch)")
         self.cb_match_stretch.setChecked(True)
         extra_row.addWidget(self.cb_match_toe)
         extra_row.addWidget(self.cb_match_stretch)
+        extra_row.addWidget(self.cb_quick_key_curr)
         limb_v.addLayout(extra_row)
         root.addWidget(limb_grp)
 
@@ -240,8 +299,10 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         root.addLayout(action_row)
 
         sub_action_row = QtWidgets.QHBoxLayout()
-        self.btn_snap_curr = QtWidgets.QPushButton("仅当前帧对齐测试")
+        self.btn_snap_curr = QtWidgets.QPushButton("仅当前帧对齐并 K 帧（单帧）")
+        self.btn_snap_curr.setToolTip("只在当前这一帧对齐并写入 1 个关键帧，绝不在前后帧乱 K 帧（可取消下方开关仅预览姿态）")
         self.btn_verify = QtWidgets.QPushButton("检测当前范围 FK vs IK 误差")
+        self.btn_verify.setToolTip("检查当前时间范围内 FK 与 IK 关节链的最大位置/旋转偏差")
         sub_action_row.addWidget(self.btn_snap_curr)
         sub_action_row.addWidget(self.btn_verify)
         root.addLayout(sub_action_row)
@@ -366,6 +427,38 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         self.btn_snap_curr.clicked.connect(self._on_snap_current_frame)
         self.btn_verify.clicked.connect(self._on_verify_range)
 
+        self.rb_dir_ik2fk.toggled.connect(self._update_direction_ui)
+        self.rb_dir_fk2ik.toggled.connect(self._update_direction_ui)
+
+        for key in adapter.LIMB_ORDER:
+            self._limb_switch_spins[key].valueChanged.connect(
+                lambda val, k=key: self._on_quick_switch_spin(k, val)
+            )
+            self._limb_btn_ik[key].clicked.connect(
+                lambda _=False, k=key: self._on_quick_switch_preset(k, to_ik=True)
+            )
+            self._limb_btn_fk[key].clicked.connect(
+                lambda _=False, k=key: self._on_quick_switch_preset(k, to_ik=False)
+            )
+            self._limb_btn_sel[key].clicked.connect(
+                lambda _=False, k=key: self._on_select_switch_ctrl(k)
+            )
+
+    def _is_fk2ik(self) -> bool:
+        return self.rb_dir_fk2ik.isChecked()
+
+    def _update_direction_ui(self) -> None:
+        if self._is_fk2ik():
+            self.btn_bake.setText("执行 FK → IK 关键帧烘焙")
+            self.btn_sel_ik_limbs.setText("仅选当前 FK 肢体")
+            self.cb_switch_fk.setText("完成后自动切换开关到 IK")
+            self.cb_clear_ik.setText("清除原 FK 在范围内的关键帧 (慎选)")
+        else:
+            self.btn_bake.setText("执行 IK → FK 关键帧烘焙")
+            self.btn_sel_ik_limbs.setText("仅选当前 IK 肢体")
+            self.cb_switch_fk.setText("完成后自动切换开关到 FK")
+            self.cb_clear_ik.setText("清除原 IK 在范围内的关键帧 (慎选)")
+
     # ------------------------------------------------------------------
     # State Sync Helpers
     # ------------------------------------------------------------------
@@ -412,17 +505,39 @@ class LZIkToFkWindow(QtWidgets.QDialog):
 
     def _update_limb_badges(self) -> None:
         ns = self._current_namespace()
+        profiles_seen = set()
         for key in adapter.LIMB_ORDER:
             spec = adapter.build_limb_spec(ns, key)
             cb = self._limb_checks[key]
             lbl = self._limb_status_labels[key]
+            spin = self._limb_switch_spins[key]
+            b_ik = self._limb_btn_ik[key]
+            b_fk = self._limb_btn_fk[key]
+            b_sel = self._limb_btn_sel[key]
             if spec is None:
                 cb.setEnabled(False)
                 cb.setChecked(False)
+                spin.setEnabled(False)
+                b_ik.setEnabled(False)
+                b_fk.setEnabled(False)
+                b_sel.setEnabled(False)
                 lbl.setText("[未找到]")
                 lbl.setStyleSheet("color: #777777;")
             else:
+                profiles_seen.add(rig_profiles.RIG_PROFILE_LABELS.get(spec.rig_profile, spec.rig_profile))
                 cb.setEnabled(True)
+                spin.setEnabled(True)
+                b_ik.setEnabled(True)
+                b_fk.setEnabled(True)
+                b_sel.setEnabled(True)
+                min_v, max_v, step_v, is_enum = adapter.get_switch_attr_range(spec)
+                cur_val = float(cmds.getAttr(f"{spec.switch_ctrl}.{spec.switch_attr}"))
+                spin.blockSignals(True)
+                spin.setRange(min_v, max_v)
+                spin.setSingleStep(step_v)
+                spin.setDecimals(0 if (is_enum or step_v >= 1.0) else 2)
+                spin.setValue(cur_val)
+                spin.blockSignals(False)
                 mode = adapter.get_limb_current_mode(spec)
                 lbl.setText(f"[{mode}]")
                 if mode == "IK":
@@ -431,6 +546,32 @@ class LZIkToFkWindow(QtWidgets.QDialog):
                     lbl.setStyleSheet("color: #81c784; font-weight: bold;")
                 else:
                     lbl.setStyleSheet("color: #90caf9; font-weight: bold;")
+        self.lbl_rig_profile.setText(" / ".join(sorted(profiles_seen)) if profiles_seen else "--")
+
+    def _on_quick_switch_spin(self, limb_key: str, val: float) -> None:
+        spec = adapter.build_limb_spec(self._current_namespace(), limb_key)
+        if spec is None:
+            return
+        if adapter.set_switch_value_quick(spec, float(val), key_current_frame=self.cb_quick_key_curr.isChecked()):
+            self._update_limb_badges()
+
+    def _on_quick_switch_preset(self, limb_key: str, to_ik: bool) -> None:
+        spec = adapter.build_limb_spec(self._current_namespace(), limb_key)
+        if spec is None:
+            return
+        target = spec.ik_value if to_ik else spec.fk_value
+        if adapter.set_switch_value_quick(spec, target, key_current_frame=self.cb_quick_key_curr.isChecked()):
+            mode_txt = "IK" if to_ik else "FK"
+            key_txt = "（已仅在当前帧 K 帧）" if self.cb_quick_key_curr.isChecked() else ""
+            self._log(f"[快捷开关] {spec.label} → {mode_txt} ({target:g}) {key_txt}")
+            self._update_limb_badges()
+
+    def _on_select_switch_ctrl(self, limb_key: str) -> None:
+        spec = adapter.build_limb_spec(self._current_namespace(), limb_key)
+        if spec is None or not cmds.objExists(spec.switch_ctrl):
+            return
+        cmds.select(spec.switch_ctrl, replace=True)
+        self._log(f"[选中] 已选中开关控制器: {spec.switch_ctrl}.{spec.switch_attr}")
 
     def _update_time_controls(self) -> None:
         is_custom = self.rb_time_custom.isChecked()
@@ -463,7 +604,8 @@ class LZIkToFkWindow(QtWidgets.QDialog):
     def _on_namespace_from_selection(self) -> None:
         ns = adapter.get_namespace_from_selection()
         if ns is None:
-            self._log("[提示] 当前选中对象不属于已知 LZ_RIG_Grp 角色。")
+            self._log("[提示] 当前选中对象不属于已识别的绑定角色。")
+            self._log(generic_rig_discovery.diagnose_selected_rig())
             return
         idx = self.ns_combo.findData(ns)
         if idx >= 0:
@@ -477,11 +619,16 @@ class LZIkToFkWindow(QtWidgets.QDialog):
 
     def _on_select_ik_limbs(self) -> None:
         ns = self._current_namespace()
+        want_fk = self._is_fk2ik()
         for key, cb in self._limb_checks.items():
             if not cb.isEnabled():
                 continue
             spec = adapter.build_limb_spec(ns, key)
-            cb.setChecked(spec is not None and adapter.get_limb_current_mode(spec) != "FK")
+            if spec is None:
+                cb.setChecked(False)
+                continue
+            mode = adapter.get_limb_current_mode(spec)
+            cb.setChecked(mode != "IK" if want_fk else mode != "FK")
 
     def _on_select_limbs_from_maya(self) -> None:
         ns = self._current_namespace()
@@ -532,15 +679,27 @@ class LZIkToFkWindow(QtWidgets.QDialog):
             self._log("[提示] 请先勾选至少一个有效肢体。")
             return
         curr_t = cmds.currentTime(q=True)
-        self._log(f"--- 当前帧 ({curr_t:g}) 单帧对齐测试 ---")
+        fk2ik = self._is_fk2ik()
+        key_only = self.cb_quick_key_curr.isChecked()
+        dir_label = "FK → IK" if fk2ik else "IK → FK"
+        mode_label = "单帧对齐并 K 帧" if key_only else "仅预览对齐（不 K 帧）"
+        self._log(f"--- 当前帧 ({curr_t:g}) {dir_label} {mode_label} ---")
         for spec in specs:
             try:
-                p_err, r_err = adapter.snap_limb_single_frame(
-                    spec,
-                    switch_to_fk=self.cb_switch_fk.isChecked(),
-                    match_toe=self.cb_match_toe.isChecked(),
-                    match_stretch=self.cb_match_stretch.isChecked(),
-                )
+                if fk2ik:
+                    p_err, r_err = adapter.snap_limb_fk_to_ik(
+                        spec,
+                        switch_to_ik=self.cb_switch_fk.isChecked(),
+                        key_current_frame=key_only,
+                    )
+                else:
+                    p_err, r_err = adapter.snap_limb_single_frame(
+                        spec,
+                        switch_to_fk=self.cb_switch_fk.isChecked(),
+                        match_toe=self.cb_match_toe.isChecked(),
+                        match_stretch=self.cb_match_stretch.isChecked(),
+                        key_current_frame=key_only,
+                    )
                 self._log(f"[{spec.label}] 对齐完成 | 末端位置误差: {p_err:.4f} cm | 最大旋转误差: {r_err:.4f}°")
             except Exception as exc:
                 self._log(f"[错误] {spec.label}: {exc}")
@@ -606,7 +765,9 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         )
 
         self.progress.setValue(0)
-        self._log(f"=== 开始 IK → FK 关键帧烘焙 ({start_f:g} ~ {end_f:g} | 模式: {mode} | 共 {len(specs)} 肢体) ===")
+        fk2ik = self._is_fk2ik()
+        dir_label = "FK → IK" if fk2ik else "IK → FK"
+        self._log(f"=== 开始 {dir_label} 关键帧烘焙 ({start_f:g} ~ {end_f:g} | 模式: {mode} | 共 {len(specs)} 肢体) ===")
         QtWidgets.QApplication.processEvents()
 
         import time as _time
@@ -619,7 +780,10 @@ class LZIkToFkWindow(QtWidgets.QDialog):
                 # Repaint progress bar directly without processEvents() re-entry while ogs(pause=True)!
                 self.progress.repaint()
 
-            reports = adapter.bake_limbs_batch(specs, config, progress_cb=_cb)
+            if fk2ik:
+                reports = adapter.bake_limbs_fk_to_ik_batch(specs, config, progress_cb=_cb)
+            else:
+                reports = adapter.bake_limbs_batch(specs, config, progress_cb=_cb)
             total_ms = (_time.perf_counter() - t0_all) * 1000.0
             for report in reports:
                 pct = 100.0 * report.baked_key_count / max(report.total_frames, 1)

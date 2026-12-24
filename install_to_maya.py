@@ -25,14 +25,17 @@ import maya.mel as mel
 
 
 PACKAGES = ("maya_ik_to_fk_tool", "maya_motion_trail_tool")
-TOOLKIT_VERSION = "v2.2"
+TOOLKIT_VERSION = "v2.3"
 
 IK2FK_SHELF_CMD = (
     "import importlib\n"
     "import maya_ik_to_fk_tool.ik_fk_math as _m1\n"
+    "import maya_ik_to_fk_tool.generic_rig_discovery as _m1a\n"
+    "import maya_ik_to_fk_tool.rig_profiles as _m1b\n"
+    "import maya_ik_to_fk_tool.fk_to_ik_solver as _m1c\n"
     "import maya_ik_to_fk_tool.lz_rig_adapter as _m2\n"
     "import maya_ik_to_fk_tool.ik_fk_ui as _m3\n"
-    "importlib.reload(_m1); importlib.reload(_m2); importlib.reload(_m3)\n"
+    "importlib.reload(_m1); importlib.reload(_m1a); importlib.reload(_m1b); importlib.reload(_m1c); importlib.reload(_m2); importlib.reload(_m3)\n"
     "_m3.show()\n"
 )
 
@@ -143,7 +146,7 @@ def install(
                 _add_or_replace_shelf_button(
                     cur_shelf,
                     label="IK2FK",
-                    annotation=f"LZ_RIG IK -> FK 仅关键帧烘焙工具 ({TOOLKIT_VERSION}, Maya 2022-2027)",
+                    annotation=f"Maya 双向 IK ⇄ FK 仅关键帧烘焙与快捷切换工具 ({TOOLKIT_VERSION}, Maya 2022-2027)",
                     command=IK2FK_SHELF_CMD,
                     icon="kinJoint.png",
                 )
