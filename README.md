@@ -2,18 +2,20 @@
 
 自用的 Maya 动画小工具合集，兼容 **Maya 2022 ~ Maya 2027**（PySide2 / PySide6 通用）。
 
-最初是为了解决做角色动画时的两个烦心事：一是常规 IK 转 FK 插件动不动满帧烘焙、后续没法调曲线；二是 Maya 自带的 `motionTrail` 在 2022 视口里动不动崩，而且一调曲线就跟着闪或消失。
+最初是为了解决做角色动画时的两个烦心事：一是常规 IK/FK 转换插件动不动满帧烘焙、后续没法调曲线；二是 Maya 自带的 `motionTrail` 在 2022 视口里容易崩，而且一调曲线就跟着闪或消失。
 
 ---
 
 ## 包含工具
 
-### 1. `IK2FK` — IK 转 FK 仅关键帧烘焙（`maya_ik_to_fk_tool`）
+### 1. `IK2FK` — 双向 IK ⇄ FK 仅关键帧烘焙（`maya_ik_to_fk_tool`）
 
-面向 `LZ_RIG_Grp` 规范绑定（支持带命名空间的引用角色、右半身 `*_ctrlneg` 负缩放镜像组、拉伸 `stretch` 与脚趾 `toe0_ctrl`）：
+支持 **`LZ_RIG_Grp`**、**`Advanced Skeleton 5/6`**、**`mGear`**、**`CN_Bip001`**，以及基于连接图的**通用绑定自动识别**（含带命名空间的引用角色与 Root 无命名空间角色）：
 
-- **只 K 关键帧，不满帧**：优先保留原 IK 关键帧，自动算贝塞尔切线手柄，只在误差超过容差的区间补最少的关键帧；源数据本身满帧时可选精简重拟合。
-- **只动控制器本身**：只给 FK 控制器写旋转（以及确实发生了拉伸/缩放时的对应通道）和切换开关，不 K 任何组、不 K 骨骼、不在场景建临时约束或定位器。
+- **双向转换，只 K 关键帧不满帧**：支持 `IK → FK` 与 `FK → IK` 两种模式；优先保留原关键帧，自动算贝塞尔切线手柄，只在误差超过容差的区间补最少的关键帧；源数据本身满帧时可选精简重拟合。
+- **只动控制器本身**：只给真实 IK/FK 控制器和切换开关写入关键帧，不 K 任何组、不 K 骨骼、不在场景建临时约束或定位器。
+- **快捷数值开关 & 单帧纯净 K 帧**：面板自动识别 `0~1`、`0~10` 或枚举型开关范围，支持直接输入/滚轮微调数值、一键切 IK/FK 或选中开关控制器；单帧对齐与快捷切换仅在当前帧写入 1 个 Key，不额外写前后帧。
+- **镜像、拉伸与脚滚适配**：支持右半身负缩放镜像（如 `*_ctrlneg` 与 `scale=(-1,-1,-1)`）、`offsetParentMatrix` 与非零轴心；遇到没有 FK `stretch` 属性的绑定（如 Advanced Skeleton）时自动通过 FK 控制器位移对齐拉伸，未拉伸时不产生多余位移曲线；有 `AlignIKTo*` 原生节点时直接对齐，切 `FK → IK` 时自动复位脚滚/锁定属性并同步匹配 `IKToes` 与 `stretchy`。
 - **速度与撤销**：四肢合并单遍采样，只临时关纯表皮模型的蒙皮（不动驱动脊柱/锁骨的曲线蒙皮），支持 `AnimLayer` 动画层，全流程一步 `Ctrl+Z` 退回。
 - 支持整段滑块、时间轴高亮选区或手动填起止帧，区段首尾自动用 Step 保护前后动画。
 
@@ -28,10 +30,16 @@
 
 ---
 
+## 更新记录
+
+详见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
 ## 安装与卸载
 
 ### 安装（升级旧版也用这一步）
-1. 下载或解压本仓库。
+1. 下载或解压本仓库（或从 Releases 下载 `LZ_Maya_AnimTools_Maya2022-2027.zip`）。
 2. 打开 Maya 2022 ~ 2027，把根目录下的 `install_to_maya.py` 直接拖进 3D 视口。
 3. 脚本会自动清掉旧版本，把两个工具装进用户脚本目录，并在当前工具架加上 `IK2FK` 和 `MTrail` 两个按钮。
 
@@ -46,7 +54,7 @@
 # 打开运动轨迹
 exec(open(r"<你的路径>/maya_motion_trail_tool/launch_motion_trail.py", encoding="utf-8").read())
 
-# 打开 IK -> FK
+# 打开 IK ⇄ FK
 exec(open(r"<你的路径>/maya_ik_to_fk_tool/launch_in_maya.py", encoding="utf-8").read())
 ```
 
@@ -56,14 +64,18 @@ exec(open(r"<你的路径>/maya_ik_to_fk_tool/launch_in_maya.py", encoding="utf-
 
 ```text
 MayaAnimTools/
-├── install_to_maya.py          # 拖入视口安装（自动清旧版）
-├── uninstall_from_maya.py      # 拖入视口 / 命令行卸载清理
-├── maya_ik_to_fk_tool/         # IK -> FK 稀疏关键帧烘焙
-│   ├── ik_fk_math.py           # 贝塞尔切线拟合与稀疏抽帧算法
-│   ├── lz_rig_adapter.py       # LZ_RIG 镜像矩阵求解、批量采样与写入
-│   ├── ik_fk_ui.py             # PySide2 / PySide6 界面
-│   └── launch_in_maya.py       # 本地调试入口
-└── maya_motion_trail_tool/     # 3ds Max 风格 VP2 常驻轨迹
+├── install_to_maya.py              # 拖入视口安装（自动清旧版）
+├── uninstall_from_maya.py          # 拖入视口 / 命令行卸载清理
+├── CHANGELOG.md                    # 版本更新与修复日志
+├── maya_ik_to_fk_tool/             # 双向 IK ⇄ FK 稀疏关键帧烘焙
+│   ├── ik_fk_math.py               # 贝塞尔切线拟合与稀疏抽帧算法
+│   ├── lz_rig_adapter.py           # 镜像矩阵求解、批量采样与写入
+│   ├── fk_to_ik_solver.py          # FK → IK 对齐、极向量防翻转与批量烘焙
+│   ├── rig_profiles.py             # 多绑定规范适配（AS / mGear / CN_Bip001）
+│   ├── generic_rig_discovery.py    # 通用绑定连接图自动识别与诊断
+│   ├── ik_fk_ui.py                 # PySide2 / PySide6 界面
+│   └── launch_in_maya.py           # 本地调试入口
+└── maya_motion_trail_tool/         # 3ds Max 风格 VP2 常驻轨迹
     ├── fluid_motion_trail_vp2_plugin.py  # VP2 GPU 绘制节点
     ├── motion_trail_core.py              # 常驻运行时与局部增量刷新
     ├── motion_trail_ui.py                # PySide2 / PySide6 界面

@@ -177,13 +177,13 @@ def detect_ik_fk_values_generic(
                 expanded.extend(cmds.listConnections(f"{n}.input", source=True, destination=False) or [])
             else:
                 expanded.append(n)
+        ik_short = ik_joint.split("|")[-1] if ik_joint else ""
+        fk_short = fk_joint.split("|")[-1] if fk_joint else ""
         for node in expanded:
             ntype = cmds.nodeType(node)
             if ntype == "blendColors":
                 c1 = generic_rig_discovery._connected_joints(f"{node}.color1", source=True, destination=False)
                 c2 = generic_rig_discovery._connected_joints(f"{node}.color2", source=True, destination=False)
-                ik_short = ik_joint.split("|")[-1] if ik_joint else ""
-                fk_short = fk_joint.split("|")[-1] if fk_joint else ""
                 if (ik_short and any(ik_short in n for n in c1)) or (fk_short and any(fk_short in n for n in c2)):
                     return max_val, min_val
                 if (ik_short and any(ik_short in n for n in c2)) or (fk_short and any(fk_short in n for n in c1)):
@@ -191,12 +191,60 @@ def detect_ik_fk_values_generic(
             elif ntype == "pairBlend":
                 in1 = generic_rig_discovery._connected_joints(f"{node}.inRotate1", source=True, destination=False)
                 in2 = generic_rig_discovery._connected_joints(f"{node}.inRotate2", source=True, destination=False)
-                ik_short = ik_joint.split("|")[-1] if ik_joint else ""
-                fk_short = fk_joint.split("|")[-1] if fk_joint else ""
                 if (ik_short and any(ik_short in n for n in in2)) or (fk_short and any(fk_short in n for n in in1)):
                     return max_val, min_val
                 if (ik_short and any(ik_short in n for n in in1)) or (fk_short and any(fk_short in n for n in in2)):
                     return min_val, max_val
+            elif ntype in ("orientConstraint", "parentConstraint"):
+                try:
+                    if ntype == "orientConstraint":
+                        wal = cmds.orientConstraint(node, q=True, wal=True) or []
+                        tgts = cmds.orientConstraint(node, q=True, targetList=True) or []
+                    else:
+                        wal = cmds.parentConstraint(node, q=True, wal=True) or []
+                        tgts = cmds.parentConstraint(node, q=True, targetList=True) or []
+                except Exception:
+                    wal, tgts = [], []
+                for w_attr, tgt in zip(wal, tgts):
+                    w_plug = f"{node}.{w_attr}"
+                    if not cmds.objExists(w_plug):
+                        continue
+                    t_short = tgt.split("|")[-1]
+                    is_ik_tgt = bool(ik_short and ik_short in t_short)
+                    is_fk_tgt = bool(fk_short and fk_short in t_short)
+                    if not (is_ik_tgt or is_fk_tgt):
+                        continue
+                    # Trace upstream from weight plug back to switch_ctrl.switch_attr counting reverse nodes
+                    seen_w = set()
+                    stack = [(w_plug, False)]
+                    found_rev = None
+                    while stack:
+                        cur_p, rev_parity = stack.pop()
+                        srcs = cmds.listConnections(cur_p, source=True, destination=False, plugs=True) or []
+                        for s_plug in srcs:
+                            s_node = s_plug.split(".", 1)[0]
+                            if s_node == switch_ctrl and s_plug.split(".", 1)[-1] == switch_attr:
+                                found_rev = rev_parity
+                                break
+                            if s_node in seen_w:
+                                continue
+                            seen_w.add(s_node)
+                            st = cmds.nodeType(s_node)
+                            if st == "reverse":
+                                stack.append((f"{s_node}.input", not rev_parity))
+                                stack.append((f"{s_node}.inputX", not rev_parity))
+                            elif st in ("unitConversion", "setRange", "multiplyDivide", "remapValue", "clamp"):
+                                for ia in ("input", "value", "input1", "input1X", "inputValue"):
+                                    ip = f"{s_node}.{ia}"
+                                    if cmds.objExists(ip):
+                                        stack.append((ip, rev_parity))
+                        if found_rev is not None:
+                            break
+                    if found_rev is not None:
+                        if is_ik_tgt:
+                            return (min_val, max_val) if found_rev else (max_val, min_val)
+                        if is_fk_tgt:
+                            return (max_val, min_val) if found_rev else (min_val, max_val)
 
     if default_ik <= max_val and default_fk >= min_val:
         return default_ik, default_fk
@@ -253,6 +301,20 @@ def detect_limbs_from_selection_extra(namespace: str) -> List[str]:
     return [k for k in ("lf_arm", "rt_arm", "lf_leg", "rt_leg") if k in limbs]
 
 
+_AS_LIMB_FALLBACKS = {
+    "Arm": (
+        ("Shoulder", "Elbow", "Wrist"),
+        ("UpperArm", "ForeArm", "Hand"),
+        ("Arm", "ForeArm", "Hand"),
+    ),
+    "Leg": (
+        ("Hip", "Knee", "Ankle"),
+        ("Thigh", "Knee", "Foot"),
+        ("UpLeg", "Leg", "Foot"),
+    ),
+}
+
+
 def _build_advanced_skeleton_spec(ns: str, limb_key: str, limb_cls, label: str):
     if limb_key not in _AS_LIMB_DEFS:
         return None
@@ -263,6 +325,18 @@ def _build_advanced_skeleton_spec(ns: str, limb_key: str, limb_cls, label: str):
     switch_attr = _find_switch_attr(switch_ctrl)
     if not switch_attr:
         return None
+
+    # Try standard AS naming first, then common studio FitSkeleton renames
+    chosen = None
+    for cand_j0, cand_j1, cand_j2 in _AS_LIMB_FALLBACKS.get(grp, ((j0, j1, j2),)):
+        fk_c = [f"{ns}FK{cand_j0}_{side}", f"{ns}FK{cand_j1}_{side}", f"{ns}FK{cand_j2}_{side}"]
+        ik_j = [f"{ns}IKX{cand_j0}_{side}", f"{ns}IKX{cand_j1}_{side}", f"{ns}IKX{cand_j2}_{side}"]
+        if all(cmds.objExists(c) for c in fk_c) and all(cmds.objExists(j) for j in ik_j):
+            chosen = (cand_j0, cand_j1, cand_j2)
+            break
+    if chosen is None:
+        return None
+    j0, j1, j2 = chosen
 
     fk_ctrls = [f"{ns}FK{j0}_{side}", f"{ns}FK{j1}_{side}", f"{ns}FK{j2}_{side}"]
     ik_ctrl = f"{ns}{ik_name}_{side}"
@@ -283,12 +357,71 @@ def _build_advanced_skeleton_spec(ns: str, limb_key: str, limb_cls, label: str):
     if not all(cmds.objExists(c) for c in fk_ctrls):
         return None
 
-    upstream_cands = [
-        f"{ns}FKScapula_{side}", f"{ns}FKChest_M", f"{ns}FKSpine1_M",
-        f"{ns}FKRoot_M", f"{ns}RootX_M", f"{ns}Main",
-    ]
+    # Prefer IKX2* joints if they exist and drive drv_joints via constraints
+    for i, dj in enumerate(drv_joints):
+        ikx2 = f"{ns}IKX2{chosen[i]}_{side}"
+        if cmds.objExists(ikx2):
+            cons = cmds.listConnections(dj, source=True, destination=False, type="constraint") or []
+            for cn in cons:
+                tgts = cmds.listConnections(f"{cn}.target", source=True, destination=False, type="transform") or []
+                if any(t.split("|")[-1] == ikx2.split("|")[-1] for t in tgts):
+                    ik_joints[i] = ikx2
+                    break
+
+    if grp == "Arm":
+        upstream_cands = [
+            f"{ns}FKScapula_{side}", f"{ns}FKChest_M", f"{ns}FKSpine1_M",
+            f"{ns}FKRoot_M", f"{ns}RootX_M", f"{ns}Main",
+        ]
+    else:
+        upstream_cands = [
+            f"{ns}FKRoot_M", f"{ns}RootX_M", f"{ns}Main",
+        ]
+
+    extra_ik_ctrls: List[str] = []
+    if grp == "Leg":
+        for nm in (
+            f"{ns}RollHeel_{side}",
+            f"{ns}RollToesEnd_{side}",
+            f"{ns}RollToes_{side}",
+            f"{ns}IKToes_{side}",
+        ):
+            if cmds.objExists(nm):
+                extra_ik_ctrls.append(nm)
+
+    align_cand = f"{ns}AlignIKTo{j2}_{side}"
+    ik_align_node = align_cand if cmds.objExists(align_cand) else None
+
     toe_ctrl = f"{ns}{toe}_{side}" if toe and cmds.objExists(f"{ns}{toe}_{side}") else None
     toe_jnt = f"{ns}Toes_{side}" if toe and cmds.objExists(f"{ns}Toes_{side}") else None
+    ik_toe_ctrl = f"{ns}IKToes_{side}" if toe and cmds.objExists(f"{ns}IKToes_{side}") else None
+    ik_toe_align = f"{ns}AlignIKToToes_{side}" if toe and cmds.objExists(f"{ns}AlignIKToToes_{side}") else None
+
+    fk_space_attrs: List[Tuple[str, str]] = []
+    if cmds.attributeQuery("Global", node=fk_ctrls[0], exists=True):
+        fk_space_attrs.append((fk_ctrls[0], "Global"))
+
+    ik_reset_attrs: List[Tuple[str, str, float]] = []
+    if grp == "Leg" and cmds.objExists(ik_ctrl):
+        for r_attr in ("roll", "rock", "swivel"):
+            if cmds.attributeQuery(r_attr, node=ik_ctrl, exists=True):
+                ik_reset_attrs.append((ik_ctrl, r_attr, 0.0))
+    if cmds.objExists(pv_ctrl) and cmds.attributeQuery("lock", node=pv_ctrl, exists=True):
+        ik_reset_attrs.append((pv_ctrl, "lock", 0.0))
+
+    ik_stretch_attr = None
+    if cmds.objExists(ik_ctrl) and cmds.attributeQuery("stretchy", node=ik_ctrl, exists=True):
+        s_min, s_max, _, _ = detect_switch_attr_range(ik_ctrl, "stretchy")
+        ik_stretch_attr = (ik_ctrl, "stretchy", s_min, s_max)
+
+    ik_length_attrs = None
+    if cmds.objExists(ik_ctrl):
+        for a1, a2 in (("Lenght1", "Lenght2"), ("Length1", "Length2")):
+            if cmds.attributeQuery(a1, node=ik_ctrl, exists=True) and cmds.attributeQuery(a2, node=ik_ctrl, exists=True):
+                def_l = float((cmds.attributeQuery(a1, node=ik_ctrl, listDefault=True) or [1.0])[0])
+                ik_length_attrs = (ik_ctrl, a1, a2, def_l if def_l > 1e-4 else 1.0)
+                break
+
     ik_val, fk_val = detect_ik_fk_values_generic(
         switch_ctrl, switch_attr, ik_ctrl, drv_joints[-1], ik_joints[-1], fk_joints[-1],
         default_ik=10.0, default_fk=0.0,
@@ -312,6 +445,14 @@ def _build_advanced_skeleton_spec(ns: str, limb_key: str, limb_cls, label: str):
         ik_value=ik_val,
         fk_value=fk_val,
         rig_profile="advanced_skeleton",
+        extra_ik_ctrls=extra_ik_ctrls,
+        ik_align_node=ik_align_node,
+        ik_toe_ctrl=ik_toe_ctrl,
+        ik_toe_align_node=ik_toe_align,
+        fk_space_attrs=fk_space_attrs,
+        ik_reset_attrs=ik_reset_attrs,
+        ik_stretch_attr=ik_stretch_attr,
+        ik_length_attrs=ik_length_attrs,
     )
 
 

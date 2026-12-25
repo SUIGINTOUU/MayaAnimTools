@@ -81,6 +81,14 @@ class LimbSpec:
     ik_value: float = 1.0
     fk_value: float = 0.0
     rig_profile: str = "lz_rig"
+    extra_ik_ctrls: List[str] = field(default_factory=list)
+    ik_align_node: Optional[str] = None
+    ik_toe_ctrl: Optional[str] = None
+    ik_toe_align_node: Optional[str] = None
+    fk_space_attrs: List[Tuple[str, str]] = field(default_factory=list)
+    ik_reset_attrs: List[Tuple[str, str, float]] = field(default_factory=list)
+    ik_stretch_attr: Optional[Tuple[str, str, float, float]] = None
+    ik_length_attrs: Optional[Tuple[str, str, str, float]] = None
 
 
 @dataclass
@@ -135,6 +143,13 @@ class _CtrlChainMeta:
     parent_rel_to_prev_ctrl: Optional[om2.MMatrix]  # M_parent * M_prev_ctrl^-1 (at rest stretch=1)
     has_external_constraint: bool = False
     parent_is_mirrored: bool = False
+    fkjnt_det_neg: bool = False
+    rest_local_translate: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rp: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    rt: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    sp: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    st: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    translate_free: Tuple[bool, bool, bool] = (False, False, False)
 
 
 # ---------------------------------------------------------------------------
@@ -585,14 +600,32 @@ def _signed_orthonormal_rot(m: om2.MMatrix) -> om2.MMatrix:
     return out
 
 
+def _negate_rot3(m: om2.MMatrix) -> om2.MMatrix:
+    """Multiply the upper-left 3x3 block by -I (preserves translation/row4)."""
+    out = om2.MMatrix(m)
+    for i in (0, 1, 2, 4, 5, 6, 8, 9, 10):
+        out[i] = -out[i]
+    return out
+
+
+def _match_rot_handedness(q: om2.MMatrix, want_neg: bool) -> om2.MMatrix:
+    """
+    Bridge handedness between det=+1 (SO(3)) and det=-1 (reflected O(3)) frames
+    via -I, matching Maya's orientConstraint reflection convention exactly.
+    """
+    if (q.det3x3() < 0.0) != want_neg:
+        return _negate_rot3(q)
+    return q
+
+
 def _world_pos(m: om2.MMatrix) -> om2.MVector:
     return om2.MVector(m[12], m[13], m[14])
 
 
 def _rotation_error_deg(m1: om2.MMatrix, m2: om2.MMatrix) -> float:
     r1 = _signed_orthonormal_rot(m1)
-    r2 = _signed_orthonormal_rot(m2)
-    # Relative rotation R_diff = R1 * R2^T (if both det=+1 or both det=-1, det=+1)
+    r2 = _match_rot_handedness(_signed_orthonormal_rot(m2), r1.det3x3() < 0.0)
+    # Relative rotation R_diff = R1 * R2^T (same det => det=+1)
     # trace(R_diff) = 1 + 2*cos(theta)
     dot_sum = (
         r1[0] * r2[0] + r1[1] * r2[1] + r1[2] * r2[2]
@@ -611,11 +644,11 @@ def _solve_local_euler_from_parent(
 ) -> Tuple[Tuple[float, float, float], om2.MEulerRotation]:
     """
     Exact local Euler solver supporting BOTH normal (det=+1) AND mirrored
-    negative-scale parent transforms (det=-1, e.g. *_ctrlneg).
+    negative-scale parent transforms (det=-1, e.g. *_ctrlneg / AS5 FKOffset*_R).
     """
     q_parent = _signed_orthonormal_rot(parent_world_mat)
-    q_desired = _signed_orthonormal_rot(desired_world_mat)
-    # Since Q_parent is orthogonal, Q_parent^-1 == Q_parent^T; det(local_mat) == +1!
+    q_desired = _match_rot_handedness(_signed_orthonormal_rot(desired_world_mat), q_parent.det3x3() < 0.0)
+    # Since Q_parent is orthogonal and handedness matches, local_mat has det == +1!
     local_mat = q_desired * q_parent.transpose()
 
     if meta.ra_inv is not None:
@@ -633,38 +666,103 @@ def _solve_local_euler_from_parent(
     return (math.degrees(euler.x), math.degrees(euler.y), math.degrees(euler.z)), euler
 
 
+def _vec_is_nonzero(v: Tuple[float, float, float], eps: float = 1e-6) -> bool:
+    return abs(v[0]) > eps or abs(v[1]) > eps or abs(v[2]) > eps
+
+
 def _compose_local_matrix(
     meta: _CtrlChainMeta,
     rx_deg: float,
     ry_deg: float,
     rz_deg: float,
     scale_override: Optional[Tuple[float, float, float]] = None,
+    translate_override: Optional[Tuple[float, float, float]] = None,
 ) -> om2.MMatrix:
-    rot_m = om2.MEulerRotation(
+    tx, ty, tz = translate_override if translate_override is not None else meta.local_translate
+    sx, sy, sz = scale_override if scale_override is not None else meta.local_scale
+
+    has_pivots = (
+        _vec_is_nonzero(meta.rp)
+        or _vec_is_nonzero(meta.rt)
+        or _vec_is_nonzero(meta.sp)
+        or _vec_is_nonzero(meta.st)
+    )
+    if not has_pivots:
+        rot_m = om2.MEulerRotation(
+            math.radians(rx_deg),
+            math.radians(ry_deg),
+            math.radians(rz_deg),
+            meta.rotate_order,
+        ).asMatrix()
+
+        m = rot_m
+        if meta.ra_mat is not None:
+            m = meta.ra_mat * m
+        if meta.jo_mat is not None:
+            m = m * meta.jo_mat
+
+        if abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6 or abs(sz - 1.0) > 1e-6:
+            sm = om2.MMatrix()
+            sm[0], sm[5], sm[10] = sx, sy, sz
+            m = sm * m
+
+        m[12] = tx
+        m[13] = ty
+        m[14] = tz
+        m[15] = 1.0
+        return m
+
+    # Full Maya transform matrix composition with non-zero pivots
+    euler = om2.MEulerRotation(
         math.radians(rx_deg),
         math.radians(ry_deg),
         math.radians(rz_deg),
         meta.rotate_order,
-    ).asMatrix()
-
-    m = rot_m
+    )
+    rot_m = euler.asMatrix()
     if meta.ra_mat is not None:
-        m = meta.ra_mat * m
+        rot_m = meta.ra_mat * rot_m
     if meta.jo_mat is not None:
-        m = m * meta.jo_mat
+        rot_m = rot_m * meta.jo_mat
+    eff_euler = om2.MTransformationMatrix(rot_m).rotation(asQuaternion=False)
 
-    sx, sy, sz = scale_override if scale_override is not None else meta.local_scale
-    if abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6 or abs(sz - 1.0) > 1e-6:
-        sm = om2.MMatrix()
-        sm[0], sm[5], sm[10] = sx, sy, sz
-        m = sm * m
+    tm = om2.MTransformationMatrix()
+    tm.setScale((sx, sy, sz), om2.MSpace.kTransform)
+    tm.setScalePivot(om2.MPoint(*meta.sp), om2.MSpace.kTransform, False)
+    tm.setScalePivotTranslation(om2.MVector(*meta.st), om2.MSpace.kTransform)
+    tm.setRotation(eff_euler)
+    tm.setRotatePivot(om2.MPoint(*meta.rp), om2.MSpace.kTransform, False)
+    tm.setRotatePivotTranslation(om2.MVector(*meta.rt), om2.MSpace.kTransform)
+    tm.setTranslation(om2.MVector(tx, ty, tz), om2.MSpace.kTransform)
+    return tm.asMatrix()
 
-    tx, ty, tz = meta.local_translate
-    m[12] = tx
-    m[13] = ty
-    m[14] = tz
-    m[15] = 1.0
-    return m
+
+def _solve_local_translate_for_target_pos(
+    meta: _CtrlChainMeta,
+    parent_world_mat: om2.MMatrix,
+    rx_deg: float,
+    ry_deg: float,
+    rz_deg: float,
+    target_world_pos: om2.MVector,
+    scale_override: Optional[Tuple[float, float, float]] = None,
+) -> Tuple[float, float, float]:
+    """
+    Solve exact local translate (tx, ty, tz) for `meta.node` so its attached
+    FK joint origin reaches `target_world_pos` under rotation (rx, ry, rz).
+    """
+    m_zero_t = _compose_local_matrix(
+        meta, rx_deg, ry_deg, rz_deg, scale_override=scale_override, translate_override=(0.0, 0.0, 0.0)
+    )
+    p_jnt_in_ctrl = om2.MPoint(
+        meta.fkjnt_rel_to_ctrl[12], meta.fkjnt_rel_to_ctrl[13], meta.fkjnt_rel_to_ctrl[14]
+    )
+    p_jnt_in_parent_zero_t = p_jnt_in_ctrl * m_zero_t
+    p_tgt_in_parent = om2.MPoint(target_world_pos.x, target_world_pos.y, target_world_pos.z) * parent_world_mat.inverse()
+    return (
+        p_tgt_in_parent.x - p_jnt_in_parent_zero_t.x,
+        p_tgt_in_parent.y - p_jnt_in_parent_zero_t.y,
+        p_tgt_in_parent.z - p_jnt_in_parent_zero_t.z,
+    )
 
 
 def _has_external_constraint_between(child_node: str, ancestor_node: str) -> bool:
@@ -724,7 +822,9 @@ def _measure_stretch_specs_and_chain_meta(
         (metas, stretch_specs, rest_seg_lengths)
         where each stretch_spec is (seg_idx, ctrl, attr, default_val, rest_len, clamps_below_one)
     """
-    # Temporarily set FK stretch attrs to default outside Undo so rest_len & parent_rel are unstretched!
+    # Temporarily set FK stretch attrs (or zero-default transform FK translate
+    # on rigs without dedicated FK stretch attrs, like AdvancedSkeleton) outside
+    # Undo so rest_len & parent_rel are unstretched!
     saved_stretch: List[Tuple[str, float, Optional[str]]] = []
     stretch_candidates: List[Tuple[int, str, str, float]] = []
 
@@ -734,6 +834,19 @@ def _measure_stretch_specs_and_chain_meta(
         if s_attr:
             def_val = float((cmds.attributeQuery(s_attr, node=ctrl, listDefault=True) or [1.0])[0])
             stretch_candidates.append((j_idx, ctrl, s_attr, def_val))
+
+    trans_reset_plugs: List[str] = []
+    if not stretch_candidates:
+        for j_idx in (1, 2):
+            ctrl = spec.fk_ctrls[j_idx]
+            if not cmds.objExists(ctrl) or cmds.nodeType(ctrl) != "transform":
+                continue
+            for ax in ("translateX", "translateY", "translateZ"):
+                if not _is_attr_free(ctrl, ax):
+                    continue
+                def_v = float((cmds.attributeQuery(ax, node=ctrl, listDefault=True) or [0.0])[0])
+                if abs(def_v) < 1e-6:
+                    trans_reset_plugs.append(f"{ctrl}.{ax}")
 
     undo_was_on = bool(cmds.undoInfo(q=True, stateWithoutFlush=True))
     cmds.undoInfo(stateWithoutFlush=False)
@@ -745,6 +858,15 @@ def _measure_stretch_specs_and_chain_meta(
             if abs(old_v - def_val) > 1e-6:
                 try:
                     cmds.setAttr(plug, def_val)
+                except Exception:
+                    pass
+
+        for plug in trans_reset_plugs:
+            old_v = float(cmds.getAttr(plug))
+            if abs(old_v) > 1e-6:
+                saved_stretch.append((plug, old_v, None))
+                try:
+                    cmds.setAttr(plug, 0.0)
                 except Exception:
                     pass
 
@@ -819,6 +941,19 @@ def _build_chain_metadata(spec: LimbSpec) -> List[_CtrlChainMeta]:
 
         lt = tuple(float(v) for v in cmds.getAttr(f"{ctrl}.translate")[0])
         ls = tuple(float(v) for v in cmds.getAttr(f"{ctrl}.scale")[0])
+        rp = tuple(float(v) for v in cmds.getAttr(f"{ctrl}.rotatePivot")[0])
+        rt = tuple(float(v) for v in cmds.getAttr(f"{ctrl}.rotatePivotTranslate")[0])
+        sp = tuple(float(v) for v in cmds.getAttr(f"{ctrl}.scalePivot")[0])
+        st = tuple(float(v) for v in cmds.getAttr(f"{ctrl}.scalePivotTranslate")[0])
+        t_free = tuple(_is_attr_free(ctrl, ax) for ax in ("translateX", "translateY", "translateZ"))
+
+        def_tx = float((cmds.attributeQuery("translateX", node=ctrl, listDefault=True) or [0.0])[0])
+        def_ty = float((cmds.attributeQuery("translateY", node=ctrl, listDefault=True) or [0.0])[0])
+        def_tz = float((cmds.attributeQuery("translateZ", node=ctrl, listDefault=True) or [0.0])[0])
+        if cmds.nodeType(ctrl) == "transform" and all(t_free) and abs(def_tx) < 1e-6 and abs(def_ty) < 1e-6 and abs(def_tz) < 1e-6:
+            rest_lt = (0.0, 0.0, 0.0)
+        else:
+            rest_lt = lt
 
         m_ctrl = _get_world_matrix(ctrl)
         m_jnt = _get_world_matrix(fk_jnt)
@@ -826,15 +961,17 @@ def _build_chain_metadata(spec: LimbSpec) -> List[_CtrlChainMeta]:
         q_jnt = _signed_orthonormal_rot(m_jnt)
         ctrl_to_fkjnt_rot = q_ctrl * q_jnt.transpose()
         fkjnt_rel_to_ctrl = m_jnt * m_ctrl.inverse()
+        fkjnt_det_neg = q_jnt.det3x3() < 0.0
 
-        m_parent = _get_world_matrix(parent) if parent else om2.MMatrix()
-        parent_mirrored = m_parent.det3x3() < 0.0
+        # exclusiveMatrix() already equals offsetParentMatrix * parent_worldMatrix!
+        m_eff_parent = _get_parent_world_matrix(ctrl)
+        parent_mirrored = m_eff_parent.det3x3() < 0.0
 
         if idx == 0:
             parent_rel = None
             has_ext = False
         else:
-            parent_rel = m_parent * prev_ctrl_world.inverse()
+            parent_rel = m_eff_parent * prev_ctrl_world.inverse()
             # Note: on right side of LZ_RIG_Grp, rt_forearm_ctrl lives under
             # rt_upperarm_ctrlold (parent-constrained to rt_upperarm_ctrl), NOT
             # directly as a DAG child of rt_upperarm_ctrl! Still rigidly linked
@@ -861,6 +998,13 @@ def _build_chain_metadata(spec: LimbSpec) -> List[_CtrlChainMeta]:
                 parent_rel_to_prev_ctrl=parent_rel,
                 has_external_constraint=has_ext,
                 parent_is_mirrored=parent_mirrored,
+                fkjnt_det_neg=fkjnt_det_neg,
+                rest_local_translate=rest_lt,
+                rp=rp,
+                rt=rt,
+                sp=sp,
+                st=st,
+                translate_free=t_free,
             )
         )
         prev_ctrl_world = m_ctrl
@@ -893,11 +1037,16 @@ def _build_single_ctrl_meta(node: str, target_jnt: str) -> _CtrlChainMeta:
 
     lt = tuple(float(v) for v in cmds.getAttr(f"{node}.translate")[0])
     ls = tuple(float(v) for v in cmds.getAttr(f"{node}.scale")[0])
+    rp = tuple(float(v) for v in cmds.getAttr(f"{node}.rotatePivot")[0])
+    rt = tuple(float(v) for v in cmds.getAttr(f"{node}.rotatePivotTranslate")[0])
+    sp = tuple(float(v) for v in cmds.getAttr(f"{node}.scalePivot")[0])
+    st = tuple(float(v) for v in cmds.getAttr(f"{node}.scalePivotTranslate")[0])
+    t_free = tuple(_is_attr_free(node, ax) for ax in ("translateX", "translateY", "translateZ"))
     m_ctrl = _get_world_matrix(node)
     m_jnt = _get_world_matrix(target_jnt)
     q_ctrl = _signed_orthonormal_rot(m_ctrl)
     q_jnt = _signed_orthonormal_rot(m_jnt)
-    m_parent = _get_world_matrix(parent) if parent else om2.MMatrix()
+    m_eff_parent = _get_parent_world_matrix(node)
     return _CtrlChainMeta(
         node=node,
         parent_node=parent,
@@ -911,7 +1060,14 @@ def _build_single_ctrl_meta(node: str, target_jnt: str) -> _CtrlChainMeta:
         ctrl_to_fkjnt_rot=q_ctrl * q_jnt.transpose(),
         fkjnt_rel_to_ctrl=m_jnt * m_ctrl.inverse(),
         parent_rel_to_prev_ctrl=None,
-        parent_is_mirrored=m_parent.det3x3() < 0.0,
+        parent_is_mirrored=m_eff_parent.det3x3() < 0.0,
+        fkjnt_det_neg=q_jnt.det3x3() < 0.0,
+        rest_local_translate=lt,
+        rp=rp,
+        rt=rt,
+        sp=sp,
+        st=st,
+        translate_free=t_free,
     )
 
 
@@ -946,16 +1102,28 @@ def collect_source_keyframes(
     direction: str = "ik2fk",
 ) -> List[float]:
     nodes = list(spec.fk_ctrls if direction == "fk2ik" else spec.ik_ctrls) + [spec.switch_ctrl]
+    if direction == "ik2fk" and spec.extra_ik_ctrls:
+        nodes.extend(spec.extra_ik_ctrls)
     if include_upstream:
         nodes.extend(spec.upstream_ctrls)
     if spec.toe_ctrl and cmds.objExists(spec.toe_ctrl):
         nodes.append(spec.toe_ctrl)
 
-    for fk in spec.fk_ctrls:
-        if cmds.attributeQuery("follow", node=fk, exists=True):
-            ks = cmds.keyframe(f"{fk}.follow", q=True, tc=True, time=(start_frame, end_frame)) or []
+    for ctrl, attr in spec.fk_space_attrs:
+        plug = f"{ctrl}.{attr}"
+        if cmds.objExists(plug):
+            ks = cmds.keyframe(plug, q=True, tc=True, time=(start_frame, end_frame)) or []
             if ks:
-                nodes.append(f"{fk}.follow")
+                nodes.append(plug)
+
+    for ctrl in list(spec.fk_ctrls) + list(spec.ik_ctrls):
+        for s_attr in ("follow", "Global"):
+            if cmds.objExists(ctrl) and cmds.attributeQuery(s_attr, node=ctrl, exists=True):
+                plug = f"{ctrl}.{s_attr}"
+                if plug not in nodes:
+                    ks = cmds.keyframe(plug, q=True, tc=True, time=(start_frame, end_frame)) or []
+                    if ks:
+                        nodes.append(plug)
 
     times = {float(start_frame), float(end_frame)}
     for item in nodes:
@@ -966,7 +1134,7 @@ def collect_source_keyframes(
             ft = float(t)
             if start_frame <= ft <= end_frame:
                 times.add(ft)
-                if item.endswith(".follow") or item == spec.switch_ctrl:
+                if item.endswith(".follow") or item.endswith(".Global") or item == spec.switch_ctrl:
                     if ft - 1.0 >= start_frame:
                         times.add(ft - 1.0)
 
@@ -1327,14 +1495,35 @@ def snap_limb_single_frame(
                 s_val = (ratio - 1.0) if abs(def_val) < 1e-6 else (def_val * ratio)
                 _apply_val(f"{ctrl}.{s_attr}", s_val)
 
-            # 2) Solve parent -> child FK rotations (exact signed O(3) handles *_ctrlneg!)
+            # 2) Solve parent -> child FK rotations (exact signed O(3) + -I handedness bridge!)
             for meta, tmat in zip(metas, target_mats):
-                desired = meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(tmat)
+                q_tgt = _match_rot_handedness(_signed_orthonormal_rot(tmat), meta.fkjnt_det_neg)
+                desired = meta.ctrl_to_fkjnt_rot * q_tgt
                 parent_wm = _get_parent_world_matrix(meta.node)
                 deg, _ = _solve_local_euler_from_parent(meta, parent_wm, desired)
                 for axis, val in zip(("rotateX", "rotateY", "rotateZ"), deg):
                     if _is_attr_free(meta.node, axis):
                         _apply_val(f"{meta.node}.{axis}", val)
+
+                # Match IK stretch via FK translate when rig has no FK stretch attr (e.g. AS5/6)
+                if match_stretch and not stretch_specs and all(meta.translate_free):
+                    t_sol = _solve_local_translate_for_target_pos(
+                        meta, parent_wm, deg[0], deg[1], deg[2], _world_pos(tmat)
+                    )
+                    rest_t = meta.rest_local_translate
+                    delta = math.sqrt(
+                        (t_sol[0] - rest_t[0]) ** 2
+                        + (t_sol[1] - rest_t[1]) ** 2
+                        + (t_sol[2] - rest_t[2]) ** 2
+                    )
+                    if delta > 0.05:
+                        for axis, val in zip(("translateX", "translateY", "translateZ"), t_sol):
+                            _apply_val(f"{meta.node}.{axis}", val)
+                    else:
+                        cur_t = cmds.getAttr(f"{meta.node}.translate")[0]
+                        if any(abs(cur_t[i] - rest_t[i]) > 1e-4 for i in range(3)):
+                            for axis, val in zip(("translateX", "translateY", "translateZ"), rest_t):
+                                _apply_val(f"{meta.node}.{axis}", val)
 
             # 3) Match end hand scale if keyable & unlocked
             if spec.key.endswith("_arm") and spec.ik_ctrls:
@@ -1350,7 +1539,8 @@ def snap_limb_single_frame(
 
             # 5) Match toe in FK space
             if toe_meta is not None and toe_target_mat is not None:
-                desired_toe = toe_meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(toe_target_mat)
+                q_toe_tgt = _match_rot_handedness(_signed_orthonormal_rot(toe_target_mat), toe_meta.fkjnt_det_neg)
+                desired_toe = toe_meta.ctrl_to_fkjnt_rot * q_toe_tgt
                 toe_parent_wm = _get_parent_world_matrix(toe_meta.node)
                 tdeg, _ = _solve_local_euler_from_parent(toe_meta, toe_parent_wm, desired_toe)
                 for axis, val in zip(("rotateX", "rotateY", "rotateZ"), tdeg):
@@ -1377,12 +1567,16 @@ def snap_limb_fk_to_ik(
     spec: LimbSpec,
     switch_to_ik: bool = True,
     key_current_frame: bool = True,
+    match_toe: bool = True,
+    match_stretch: bool = True,
 ) -> Tuple[float, float]:
     """Snap a single limb from FK -> IK at the current frame."""
     return fk_to_ik_solver.snap_limb_fk_to_ik_single_frame(
         spec,
         switch_to_ik=switch_to_ik,
         key_current_frame=key_current_frame,
+        match_toe=match_toe,
+        match_stretch=match_stretch,
         resolve_anim_layer_fn=_resolve_anim_layer_write_plan,
     )
 
@@ -1475,11 +1669,12 @@ def bake_limbs_batch(
                 toe_meta = _build_single_ctrl_meta(spec.toe_ctrl, spec.toe_jnt) if use_toe else None
 
                 # Pre-resolve fast MDagPaths for zero-string-lookup matrix reads
+                # Store ctrl dagPaths for exclusiveMatrix() so offsetParentMatrix is always included!
                 drv_dags = [_dag_path(j) for j in spec.drv_joints]
                 ik_dags = [_dag_path(j) for j in spec.ik_joints]
-                rp_dag = _dag_path(metas[0].parent_node) if metas[0].parent_node else None
+                rp_dag = _dag_path(metas[0].node)
                 ext_dags = [
-                    _dag_path(m.parent_node) if (i > 0 and m.has_external_constraint and m.parent_node) else None
+                    _dag_path(m.node) if (i > 0 and m.has_external_constraint) else None
                     for i, m in enumerate(metas)
                 ]
                 toe_jnt_dag = _dag_path(spec.toe_jnt) if use_toe else None
@@ -1537,8 +1732,8 @@ def bake_limbs_batch(
                     )
                     dags = lc["ik_dags"] if use_ik else lc["drv_dags"]
                     lc["target_mats"][t] = [d.inclusiveMatrix() for d in dags]
-                    lc["rp_mats"][t] = lc["rp_dag"].inclusiveMatrix() if lc["rp_dag"] else om2.MMatrix()
-                    lc["ext_mats"][t] = [d.inclusiveMatrix() if d is not None else None for d in lc["ext_dags"]]
+                    lc["rp_mats"][t] = lc["rp_dag"].exclusiveMatrix() if lc["rp_dag"] else om2.MMatrix()
+                    lc["ext_mats"][t] = [d.exclusiveMatrix() if d is not None else None for d in lc["ext_dags"]]
                     if lc["check_hand_scale"]:
                         ik_c = spec.ik_ctrls[0]
                         lc["hand_scales"][t] = (
@@ -1564,7 +1759,7 @@ def bake_limbs_batch(
                 cmds.currentTime(start_f, edit=True)
                 for lc in limb_ctx:
                     if lc["use_toe"] and lc["toe_meta"] and lc["toe_meta"].parent_node:
-                        q_toe_par = _signed_orthonormal_rot(_get_world_matrix(lc["toe_meta"].parent_node))
+                        q_toe_par = _signed_orthonormal_rot(_get_parent_world_matrix(lc["toe_meta"].node))
                         q_foot_ctrl = _signed_orthonormal_rot(_get_world_matrix(lc["spec"].fk_ctrls[-1]))
                         lc["toe_parent_rel_rot"] = q_toe_par * q_foot_ctrl.transpose()
                     else:
@@ -1648,6 +1843,13 @@ def bake_limbs_batch(
                         if _is_attr_free(toe_meta.node, ax):
                             toe_channels[f"{toe_meta.node}.{ax}"] = []
 
+                # Prepare optional FK translate stretch channels (for rigs without dedicated FK stretch attrs, e.g. AS5/6)
+                raw_fk_trans: Dict[int, List[Tuple[float, float, float]]] = {}
+                if config.match_stretch and not stretch_specs:
+                    for j_idx, meta in enumerate(metas):
+                        if all(meta.translate_free):
+                            raw_fk_trans[j_idx] = []
+
                 # Pass 2: Pure in-memory analytical FK solve + record exact achievable FK world matrices
                 exact_fk_jnt_mats: List[List[om2.MMatrix]] = []
                 eff_stretch_ratios: List[List[float]] = []
@@ -1696,7 +1898,8 @@ def bake_limbs_batch(
                             rel_m = _scale_matrix_translation(meta.parent_rel_to_prev_ctrl, ratios[j_idx - 1])
                             w_parent = rel_m * w_prev_ctrl
 
-                        desired_rot = meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(tmats[j_idx])
+                        q_tgt = _match_rot_handedness(_signed_orthonormal_rot(tmats[j_idx]), meta.fkjnt_det_neg)
+                        desired_rot = meta.ctrl_to_fkjnt_rot * q_tgt
                         deg, euler = _solve_local_euler_from_parent(meta, w_parent, desired_rot, prev_eulers[j_idx])
                         prev_eulers[j_idx] = euler
 
@@ -1712,7 +1915,15 @@ def bake_limbs_batch(
                             channels[p_rz].append(rz)
 
                         sc_ov = hand_scale_list[i] if (j_idx == 2 and use_hand_scale) else None
-                        m_local = _compose_local_matrix(meta, rx, ry, rz, sc_ov)
+                        t_ov: Optional[Tuple[float, float, float]] = None
+                        if j_idx in raw_fk_trans:
+                            t_sol = _solve_local_translate_for_target_pos(
+                                meta, w_parent, rx, ry, rz, _world_pos(tmats[j_idx]), scale_override=sc_ov
+                            )
+                            raw_fk_trans[j_idx].append(t_sol)
+                            t_ov = t_sol
+
+                        m_local = _compose_local_matrix(meta, rx, ry, rz, sc_ov, translate_override=t_ov)
                         w_ctrl = m_local * w_parent
                         w_jnt = meta.fkjnt_rel_to_ctrl * w_ctrl
                         frame_fk_jnts.append(w_jnt)
@@ -1728,13 +1939,44 @@ def bake_limbs_batch(
 
                     if toe_meta is not None and toe_parent_rel_rot is not None and toe_mats_seq[i] is not None:
                         q_toe_parent = toe_parent_rel_rot * _signed_orthonormal_rot(w_foot_ctrl)
-                        desired_toe = toe_meta.ctrl_to_fkjnt_rot * _signed_orthonormal_rot(toe_mats_seq[i])
+                        q_toe_tgt = _match_rot_handedness(_signed_orthonormal_rot(toe_mats_seq[i]), toe_meta.fkjnt_det_neg)
+                        desired_toe = toe_meta.ctrl_to_fkjnt_rot * q_toe_tgt
                         tdeg, teuler = _solve_local_euler_from_parent(toe_meta, q_toe_parent, desired_toe, prev_toe_euler)
                         prev_toe_euler = teuler
                         for ax, val in zip(rot_axes, tdeg):
                             plug = f"{toe_meta.node}.{ax}"
                             if plug in toe_channels:
                                 toe_channels[plug].append(val)
+
+                # Only write FK translate stretch channels if displacement actually exceeds 0.05 cm!
+                active_fk_trans_plugs: Dict[int, Tuple[str, str, str]] = {}
+                for j_idx, t_seq in raw_fk_trans.items():
+                    meta = metas[j_idx]
+                    rest_t = meta.rest_local_translate
+                    max_dev = max(
+                        math.sqrt((tv[0] - rest_t[0]) ** 2 + (tv[1] - rest_t[1]) ** 2 + (tv[2] - rest_t[2]) ** 2)
+                        for tv in t_seq
+                    ) if t_seq else 0.0
+                    p_tx = f"{meta.node}.translateX"
+                    p_ty = f"{meta.node}.translateY"
+                    p_tz = f"{meta.node}.translateZ"
+                    if max_dev > 0.05:
+                        channels[p_tx] = [tv[0] for tv in t_seq]
+                        channels[p_ty] = [tv[1] for tv in t_seq]
+                        channels[p_tz] = [tv[2] for tv in t_seq]
+                        t_tol = max(config.pos_tolerance_cm, 0.05)
+                        channel_tols[p_tx] = t_tol
+                        channel_tols[p_ty] = t_tol
+                        channel_tols[p_tz] = t_tol
+                        active_fk_trans_plugs[j_idx] = (p_tx, p_ty, p_tz)
+                    else:
+                        for plug, rv in zip((p_tx, p_ty, p_tz), rest_t):
+                            if cmds.getAttr(plug, settable=True) and not cmds.getAttr(plug, lock=True):
+                                ex = cmds.keyframe(plug, q=True, tc=True, time=(start_f, end_f)) or []
+                                if ex:
+                                    cmds.cutKey(plug, time=(start_f, end_f), clear=True)
+                                if abs(float(cmds.getAttr(plug)) - rv) > 1e-4:
+                                    cmds.setAttr(plug, rv)
 
                 # Only write stretch channels if stretch actually deviated from default!
                 active_stretch_plugs: Dict[int, Tuple[str, float]] = {}
@@ -1807,12 +2049,18 @@ def bake_limbs_batch(
                             v1 = eval_ch[sp1][i]
                             r1 = (1.0 + v1) if abs(dv1) < 1e-6 else max(1e-3, v1 / dv1)
 
+                        t0_ov = (
+                            (eval_ch[active_fk_trans_plugs[0][0]][i], eval_ch[active_fk_trans_plugs[0][1]][i], eval_ch[active_fk_trans_plugs[0][2]][i])
+                            if 0 in active_fk_trans_plugs
+                            else (m0.rest_local_translate if (all(m0.translate_free) and not stretch_specs) else None)
+                        )
                         w_c0 = (
                             _compose_local_matrix(
                                 m0,
                                 eval_ch[p0_rx][i] if p0_rx in eval_ch else 0.0,
                                 eval_ch[p0_ry][i] if p0_ry in eval_ch else 0.0,
                                 eval_ch[p0_rz][i] if p0_rz in eval_ch else 0.0,
+                                translate_override=t0_ov,
                             )
                             * rp_mats_seq[i]
                         )
@@ -1823,12 +2071,18 @@ def bake_limbs_batch(
                             if ext_mats_seq[i][1] is not None
                             else _scale_matrix_translation(m1.parent_rel_to_prev_ctrl, r0) * w_c0
                         )
+                        t1_ov = (
+                            (eval_ch[active_fk_trans_plugs[1][0]][i], eval_ch[active_fk_trans_plugs[1][1]][i], eval_ch[active_fk_trans_plugs[1][2]][i])
+                            if 1 in active_fk_trans_plugs
+                            else (m1.rest_local_translate if (all(m1.translate_free) and not stretch_specs) else None)
+                        )
                         w_c1 = (
                             _compose_local_matrix(
                                 m1,
                                 eval_ch[p1_rx][i] if p1_rx in eval_ch else 0.0,
                                 eval_ch[p1_ry][i] if p1_ry in eval_ch else 0.0,
                                 eval_ch[p1_rz][i] if p1_rz in eval_ch else 0.0,
+                                translate_override=t1_ov,
                             )
                             * w_p1
                         )
@@ -1839,12 +2093,18 @@ def bake_limbs_batch(
                             if ext_mats_seq[i][2] is not None
                             else _scale_matrix_translation(m2.parent_rel_to_prev_ctrl, r1) * w_c1
                         )
+                        t2_ov = (
+                            (eval_ch[active_fk_trans_plugs[2][0]][i], eval_ch[active_fk_trans_plugs[2][1]][i], eval_ch[active_fk_trans_plugs[2][2]][i])
+                            if 2 in active_fk_trans_plugs
+                            else (m2.rest_local_translate if (all(m2.translate_free) and not stretch_specs) else None)
+                        )
                         w_c2 = (
                             _compose_local_matrix(
                                 m2,
                                 eval_ch[p2_rx][i] if p2_rx in eval_ch else 0.0,
                                 eval_ch[p2_ry][i] if p2_ry in eval_ch else 0.0,
                                 eval_ch[p2_rz][i] if p2_rz in eval_ch else 0.0,
+                                translate_override=t2_ov,
                             )
                             * w_p2
                         )

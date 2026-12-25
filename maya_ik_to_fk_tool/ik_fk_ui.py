@@ -186,6 +186,9 @@ class LZIkToFkWindow(QtWidgets.QDialog):
         self.cb_match_toe.setChecked(True)
         self.cb_match_stretch = QtWidgets.QCheckBox("同步匹配拉伸 (Stretch)")
         self.cb_match_stretch.setChecked(True)
+        self.cb_match_stretch.setToolTip(
+            "同步匹配拉伸（有专用 stretch 属性时走属性；像 AdvancedSkeleton 无 FK 拉伸属性时自动通过 FK 位移对齐拉伸）"
+        )
         extra_row.addWidget(self.cb_match_toe)
         extra_row.addWidget(self.cb_match_stretch)
         extra_row.addWidget(self.cb_quick_key_curr)
@@ -691,6 +694,8 @@ class LZIkToFkWindow(QtWidgets.QDialog):
                         spec,
                         switch_to_ik=self.cb_switch_fk.isChecked(),
                         key_current_frame=key_only,
+                        match_toe=self.cb_match_toe.isChecked(),
+                        match_stretch=self.cb_match_stretch.isChecked(),
                     )
                 else:
                     p_err, r_err = adapter.snap_limb_single_frame(

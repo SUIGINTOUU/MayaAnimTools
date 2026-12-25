@@ -32,7 +32,12 @@ _RELAY_TYPES = frozenset({
     "clamp",
     "addDoubleLinear",
     "multDoubleLinear",
+    "blendTwoAttr",
+    "blendWeighted",
+    "choice",
 })
+
+_HELPER_JOINT_TOKENS = ("twist", "part", "bendy", "ribbon", "roll", "helper", "support", "sec", "micro")
 
 _SETTINGS_NAME_HINTS = (
     "switch", "setting", "option", "prop", "config",
@@ -89,19 +94,55 @@ def _attr_is_numeric_switch(node: str, attr: str) -> bool:
         return False
 
 
+def _is_helper_joint(name: str) -> bool:
+    low = name.split("|")[-1].lower()
+    return any(tok in low for tok in _HELPER_JOINT_TOKENS)
+
+
 def _trace_chain_3(root_joint: str) -> List[str]:
+    """
+    Trace a 3-joint limb chain skipping BOTH helper/twist/part joints AND
+    intermediate transform control/offset groups (e.g. fk_UpperArm -> fk_Forearm_ctrl -> fk_Forearm).
+    """
     chain = [root_joint]
     curr = root_joint
-    for _ in range(2):
+    hops = 0
+    while len(chain) < 3 and hops < 12:
+        hops += 1
         kids = cmds.listRelatives(curr, children=True, type="joint", fullPath=False) or []
-        if not kids:
+        primary = [k for k in kids if not _is_helper_joint(k)]
+        if primary:
+            nxt = primary[0]
+            chain.append(nxt)
+            curr = nxt
+            continue
+
+        # BFS through helper joints and intermediate transform wrappers to reach the next primary joint
+        all_kids = cmds.listRelatives(curr, children=True, type="transform", fullPath=False) or []
+        found_next = None
+        q_h: deque[str] = deque(all_kids)
+        seen_h: Set[str] = set(all_kids)
+        while q_h and found_next is None:
+            h_n = q_h.popleft()
+            hkids = cmds.listRelatives(h_n, children=True, type="transform", fullPath=False) or []
+            for hk in hkids:
+                if hk in seen_h:
+                    continue
+                seen_h.add(hk)
+                if cmds.nodeType(hk) == "joint" and not _is_helper_joint(hk):
+                    found_next = hk
+                    break
+                # Continue walking through helper joints or non-joint transform wrappers
+                if cmds.nodeType(hk) != "joint" or _is_helper_joint(hk):
+                    q_h.append(hk)
+        if found_next is None:
             break
-        curr = kids[0]
-        chain.append(curr)
+        chain.append(found_next)
+        curr = found_next
     return chain
 
 
-def _walk_downstream_blenders(start_plug: str, max_hops: int = 4) -> List[Tuple[str, str]]:
+def _walk_downstream_blenders(start_plug: str, max_hops: int = 6) -> List[Tuple[str, str]]:
     """
     Walk downstream up to `max_hops` through relay math nodes to find
     (node_name, node_type) for blendColors, pairBlend, parentConstraint, orientConstraint.
@@ -126,8 +167,12 @@ def _walk_downstream_blenders(start_plug: str, max_hops: int = 4) -> List[Tuple[
             if ntype in ("blendColors", "pairBlend", "parentConstraint", "orientConstraint"):
                 found.append((dst, ntype))
             elif ntype in _RELAY_TYPES and depth < max_hops:
-                # Follow standard output plugs on relay nodes
-                for out_attr in ("output", "outputX", "outputY", "outputZ", "outputR", "outValue", "outColorR", "output1D"):
+                # Follow standard output plugs on relay nodes (including setRange.outValueX/Y/Z!)
+                for out_attr in (
+                    "output", "outputX", "outputY", "outputZ",
+                    "outputR", "outValue", "outValueX", "outValueY", "outValueZ",
+                    "outColorR", "output1D",
+                ):
                     op = f"{dst}.{out_attr}"
                     if cmds.objExists(op):
                         q.append((op, depth + 1))
@@ -181,8 +226,8 @@ def _extract_triplet_from_blender(node: str, ntype: str) -> Optional[Tuple[List[
             outs = _connected_joints(f"{node}.constraintRotate", source=False, destination=True)
         drv_j = outs[0] if outs else None
         try:
-            targets = cmds.listConnections(f"{node}.target", source=True, destination=False, type="joint") or []
-            # Deduplicate preserving order
+            targets = cmds.listConnections(f"{node}.target", source=True, destination=False, type="transform") or []
+            # Deduplicate preserving order (type="transform" includes both transform and joint!)
             uniq: List[str] = []
             for t in targets:
                 if t != node and t != drv_j and t not in uniq:
@@ -342,12 +387,69 @@ def build_generic_limb_spec(ns: str, limb_key: str, limb_cls, label: str, detect
     matched.sort(key=lambda x: x[0], reverse=True)
 
     for _, switch_ctrl, switch_attr in matched:
-        blenders = _walk_downstream_blenders(f"{switch_ctrl}.{switch_attr}", max_hops=4)
+        blenders = _walk_downstream_blenders(f"{switch_ctrl}.{switch_attr}", max_hops=6)
+        candidate_triplets: List[Tuple[List[str], List[str], List[str]]] = []
+
+        # Collect per-joint blenders so multi-blender switches (e.g. separate Shoulder/Elbow/Wrist constraints) assemble cleanly!
+        per_joint_entries: List[Tuple[int, str, str, str]] = []
+        seen_drv: Set[str] = set()
+        for bnode, btype in blenders:
+            drv_j = None
+            c1: List[str] = []
+            c2: List[str] = []
+            if btype == "blendColors":
+                outs = _connected_joints(f"{bnode}.output", source=False, destination=True)
+                drv_j = outs[0] if outs else None
+                c1 = _connected_joints(f"{bnode}.color1", source=True, destination=False)
+                c2 = _connected_joints(f"{bnode}.color2", source=True, destination=False)
+            elif btype == "pairBlend":
+                outs = _connected_joints(f"{bnode}.outRotate", source=False, destination=True)
+                drv_j = outs[0] if outs else None
+                c1 = _connected_joints(f"{bnode}.inRotate1", source=True, destination=False)
+                c2 = _connected_joints(f"{bnode}.inRotate2", source=True, destination=False)
+            elif btype in ("parentConstraint", "orientConstraint"):
+                outs = _connected_joints(f"{bnode}.constraintRotateX", source=False, destination=True)
+                if not outs:
+                    outs = _connected_joints(f"{bnode}.constraintRotate", source=False, destination=True)
+                drv_j = outs[0] if outs else None
+                try:
+                    tgts = cmds.listConnections(f"{bnode}.target", source=True, destination=False, type="transform") or []
+                    uniq = []
+                    for t in tgts:
+                        if t != bnode and t != drv_j and t not in uniq:
+                            uniq.append(t)
+                    if len(uniq) >= 2:
+                        c1, c2 = [uniq[0]], [uniq[1]]
+                except Exception:
+                    pass
+            if drv_j and c1 and c2 and not _is_helper_joint(drv_j) and drv_j not in seen_drv:
+                seen_drv.add(drv_j)
+                long_p = (cmds.ls(drv_j, long=True) or [drv_j])[0]
+                depth = long_p.count("|")
+                n1, n2 = c1[0].lower(), c2[0].lower()
+                if "fk" in n1 or "ik" in n2:
+                    per_joint_entries.append((depth, drv_j, c1[0], c2[0]))
+                elif "ik" in n1 or "fk" in n2:
+                    per_joint_entries.append((depth, drv_j, c2[0], c1[0]))
+                else:
+                    per_joint_entries.append((depth, drv_j, c1[0], c2[0]))
+
+        if len(per_joint_entries) >= 3:
+            per_joint_entries.sort(key=lambda item: item[0])
+            limb_only = [e for e in per_joint_entries if _has_limb_token(e[1], is_arm)]
+            picked = limb_only[:3] if len(limb_only) >= 3 else per_joint_entries[:3]
+            candidate_triplets.append((
+                [e[1] for e in picked],
+                [e[2] for e in picked],
+                [e[3] for e in picked],
+            ))
+
         for bnode, btype in blenders:
             triplet = _extract_triplet_from_blender(bnode, btype)
-            if triplet is None:
-                continue
-            drv_jnts, fk_jnts, ik_jnts = triplet
+            if triplet is not None:
+                candidate_triplets.append(triplet)
+
+        for drv_jnts, fk_jnts, ik_jnts in candidate_triplets:
             fk_ctrls = [_find_driving_ctrl_for_node(j) for j in fk_jnts]
             if not all(fk_ctrls):
                 continue
@@ -396,14 +498,18 @@ def diagnose_selected_rig() -> str:
     """Return a concise diagnostic report for the currently selected node(s) in Maya."""
     sel = cmds.ls(selection=True, long=False) or []
     if not sel:
-        return "[诊断] 当前未选中任何对象，请先选中 Zelda 角色的任意控制器后重试。"
+        return "[诊断] 当前未选中任何对象，请先选中角色的任意控制器后重试。"
 
     lines = [f"[诊断] 选中对象 ({len(sel)}): {', '.join(sel[:5])}"]
     for node in sel[:3]:
         ns = _split_ns(node)
         ud = cmds.listAttr(node, ud=True, keyable=True) or []
         sw_attrs = [a for a in ud if _is_switch_attr_name(a)]
-        lines.append(f"  - {node} | namespace='{ns or '<Root>'}' | 开关候选属性: {sw_attrs or '无'}")
+        extra = ""
+        if sw_attrs:
+            bl = _walk_downstream_blenders(f"{node}.{sw_attrs[0]}", max_hops=6)
+            extra = f" | 下游混合节点数: {len(bl)}"
+        lines.append(f"  - {node} | namespace='{ns or '<Root>'}' | 开关候选属性: {sw_attrs or '无'}{extra}")
     ns_all = discover_generic_namespaces()
     lines.append(f"  - 全场景扫描到含 IK/FK 属性的命名空间: {ns_all or '无'}")
     return "\n".join(lines)
