@@ -52,8 +52,6 @@ try:
 except ImportError:
     from PySide2 import QtCore, QtWidgets
 
-from . import fast_eval_graph
-
 
 TOOL_GROUP_NAME = "motion_trail_pro_group"
 DISPLAY_NODE_NAME = "fluid_motion_trail_vp2_display"
@@ -205,10 +203,10 @@ def ensure_vp2_plugin_loaded() -> bool:
 
 def refresh_vp2_views(
     display_shape: Optional[str] = None,
-    force: bool = False,
+    force: bool = True,
     display_mobj_handle: Optional[om2.MObjectHandle] = None,
 ) -> None:
-    """Mark VP2 draw override dirty and schedule viewport repaint (non-blocking by default)."""
+    """Mark VP2 draw override dirty and repaint 3D viewport (force=True guarantees immediate update)."""
     if cmds.about(batch=True):
         return
     if display_mobj_handle is not None and display_mobj_handle.isValid() and display_mobj_handle.isAlive():
@@ -399,34 +397,6 @@ def _mesh_has_deformer(shape_node: str) -> bool:
     return False
 
 
-def _is_safe_render_mesh_deformer(gf: str, excluded_shapes: Set[str]) -> bool:
-    """True only when every geometry deformed by `gf` is an untracked render mesh with no rig pins."""
-    try:
-        geos = cmds.deformer(gf, q=True, geometry=True) or []
-    except Exception:
-        return False
-    if not geos:
-        return False
-    for g in geos:
-        if not cmds.objExists(g) or cmds.nodeType(g) != "mesh":
-            return False
-        if g in excluded_shapes or g.split("|")[-1] in excluded_shapes:
-            return False
-        try:
-            future = cmds.listConnections(g, source=False, destination=True) or []
-            for dst in future:
-                dt = cmds.nodeType(dst)
-                if dt in (
-                    "follicle", "uvPin", "proximityPin", "pointOnPolyConstraint",
-                    "geometryConstraint", "normalConstraint", "closestPointOnMesh",
-                    "rivet", "joint", "motionPath",
-                ) or dt.endswith("Constraint"):
-                    return False
-        except Exception:
-            return False
-    return True
-
-
 def _cache_entry_om2_handles(entry: "TrackedTrailEntry") -> None:
     """Populate cached MObjectHandle / MDagPath / MPlug handles once per entry."""
     try:
@@ -461,14 +431,12 @@ class TrackedTrailEntry:
     stale_frames: Set[int] = field(default_factory=set)
     start_frame: int = 1
     end_frame: int = 100
-    # Cached OpenMaya handles & fast analytical eval state (zero-cmds steady state!)
+    # Cached OpenMaya handles (100% real Maya DG via shared MDGContext!)
     obj_handle: Optional[om2.MObjectHandle] = None
     dag_path: Optional[om2.MDagPath] = None
     wm_plug: Optional[om2.MPlug] = None
     pm_plug: Optional[om2.MPlug] = None
     wmesh_plug: Optional[om2.MPlug] = None
-    upstream_curves: Set[str] = field(default_factory=set)
-    fast_eval_fn: Optional[Callable[[om2.MTime, dict], Tuple[float, float, float]]] = None
     render_snap_dirty: bool = True
     render_snap: Optional[Tuple[Tuple[int, ...], Tuple[Tuple[float, float, float], ...], frozenset]] = None
 
@@ -508,11 +476,9 @@ class FluidMotionTrailEngine:
         self._last_live_frame: Optional[int] = None
         self._last_live_pts: Dict[str, Tuple[float, float, float]] = {}
         self._use_live_for_cur: bool = False
+        self._live_moved_since_refresh: bool = False
         self._last_eval_ms: float = 0.0
         self._last_refresh_info: str = "就绪"
-        self._fast_eval = fast_eval_graph.FastRigEvaluator()
-        self._fast_eval_dirty: bool = True
-        self._curve_to_entries: Dict[str, List[TrackedTrailEntry]] = {}
 
     # ------------------------------------------------------------------
     # Target Definition & Single-Node VP2 Display Lifecycle
@@ -644,9 +610,7 @@ class FluidMotionTrailEngine:
             self._last_live_frame = None
             self._last_live_pts.clear()
             self._use_live_for_cur = False
-            self._fast_eval.clear()
-            self._fast_eval_dirty = True
-            self._curve_to_entries.clear()
+            self._live_moved_since_refresh = False
 
             if self.display_transform and cmds.objExists(self.display_transform):
                 try:
@@ -801,9 +765,7 @@ class FluidMotionTrailEngine:
             self._last_live_frame = None
             self._last_live_pts.clear()
             self._use_live_for_cur = False
-            self._fast_eval.clear()
-            self._fast_eval_dirty = True
-            self._curve_to_entries.clear()
+            self._live_moved_since_refresh = False
         else:
             self.clear_trails()
             self._ensure_display_node()
@@ -839,8 +801,6 @@ class FluidMotionTrailEngine:
         if changed:
             self.entries = alive
             self.tracked_sources = [e.source_obj for e in alive]
-            self._fast_eval_dirty = True
-            self._curve_to_entries.clear()
             if not alive:
                 self.clear_trails()
                 return False
@@ -932,15 +892,9 @@ class FluidMotionTrailEngine:
         except Exception:
             return set()
 
-    def _seed_entry_curve_caches(
-        self,
-        start_f: int,
-        end_f: int,
-        target_entries: Optional[Sequence[TrackedTrailEntry]] = None,
-    ) -> None:
+    def _seed_entry_curve_caches(self, start_f: int, end_f: int) -> None:
         """Pre-populate per-curve keyframe cache for tracked entries so single-channel retimes/deletes are ALWAYS caught."""
-        pool = self.entries if target_entries is None else target_entries
-        for entry in pool:
+        for entry in self.entries:
             src = entry.source_obj
             if not src or ".vtx[" in src or ".cv[" in src or not cmds.objExists(src):
                 continue
@@ -957,17 +911,15 @@ class FluidMotionTrailEngine:
         self,
         start_f: int,
         end_f: int,
-        target_entries: Optional[Sequence[TrackedTrailEntry]] = None,
     ) -> Tuple[bool, Set[int], Set[int]]:
         """
-        Update cached keyframe sets on target entries (or all entries).
+        Update cached keyframe sets on ALL entries.
         Returns: (any_changed, symmetric_diff_keys, union_of_old_and_new_keys).
         """
         changed = False
         diff_keys: Set[int] = set()
         all_keys: Set[int] = set()
-        pool = self.entries if target_entries is None else target_entries
-        for entry in pool:
+        for entry in self.entries:
             entry.start_frame = start_f
             entry.end_frame = end_f
             old_keys = entry.key_frames
@@ -979,46 +931,8 @@ class FluidMotionTrailEngine:
                 entry.key_frames = new_keys
                 entry.render_snap_dirty = True
                 changed = True
-        self._seed_entry_curve_caches(start_f, end_f, target_entries=pool)
+        self._seed_entry_curve_caches(start_f, end_f)
         return changed, diff_keys, all_keys
-
-    def _ensure_fast_eval_compiled(self, start_f: int, end_f: int) -> None:
-        """Compile analytical C++ MFnAnimCurve evaluators & curve->entries map."""
-        if not self.entries:
-            return
-        if not self._fast_eval_dirty and self._fast_eval.is_valid():
-            return
-        self._fast_eval.clear()
-        self._curve_to_entries.clear()
-        ui_unit = om2.MTime.uiUnit()
-
-        mid_f = (start_f + end_f) // 2
-        probes = [start_f]
-        if mid_f != start_f:
-            probes.append(mid_f)
-        elif end_f != start_f:
-            probes.append(end_f)
-
-        def _dg_verify_sample(entry: TrackedTrailEntry, f_int: int):
-            ctx = om2.MDGContext(om2.MTime(float(f_int), ui_unit))
-            return self._sample_single_entry(entry, f_int, is_live=False, ui_unit=ui_unit, dg_ctx=ctx)
-
-        for entry in self.entries:
-            fn, up_curves = self._fast_eval.compile_and_verify_entry(
-                entry, probes, ui_unit, _dg_verify_sample, tol_cm=0.01
-            )
-            entry.fast_eval_fn = fn
-            # Merge direct keyframe curves on the source so AnimLayer/key-only curves map too
-            try:
-                if entry.mode not in ("mesh_vtx", "mesh_center", "cv_fallback"):
-                    up_curves.update(cmds.keyframe(entry.source_obj, q=True, name=True) or [])
-            except Exception:
-                pass
-            entry.upstream_curves = up_curves
-            for cn in up_curves:
-                self._curve_to_entries.setdefault(cn, []).append(entry)
-
-        self._fast_eval_dirty = False
 
     def _enqueue_frames_priority(self, frames: Sequence[int], prepend: bool = True) -> int:
         added = []
@@ -1074,7 +988,6 @@ class FluidMotionTrailEngine:
                 entry.world_points.clear()
                 entry.stale_frames.clear()
                 entry.render_snap_dirty = True
-            self._fast_eval_dirty = True
         else:
             vis_set = set(prioritized)
             for entry in self.entries:
@@ -1087,6 +1000,7 @@ class FluidMotionTrailEngine:
 
         # Immediately update current frame in-place (zero-lag feedback!)
         self._use_live_for_cur = False
+        self._live_moved_since_refresh = False
         seed_pts = self._sample_all_entries_at_frame(self.entries, cur_i, use_live_cur=False)
         for entry in self.entries:
             if entry.source_obj in seed_pts:
@@ -1108,24 +1022,20 @@ class FluidMotionTrailEngine:
         live_frame: int,
         use_live_cur: bool = False,
         tol_cm: float = 1e-4,
-        candidate_entries: Optional[Sequence[TrackedTrailEntry]] = None,
-    ) -> List[TrackedTrailEntry]:
+    ) -> bool:
         """
-        Ultra-fast dirty probe returning the EXACT list of entries that actually moved
-        (empty list => unrelated edit, 0 frames recomputed!).
+        Ultra-fast (<2ms) dirty probe: check whether any tracked target actually
+        moved at probe_frames compared to cached world_points.
         """
-        pool = self.entries if candidate_entries is None else candidate_entries
-        if not pool:
-            return []
+        if not self.entries:
+            return False
         tol_sq = tol_cm * tol_cm
-        moved: List[TrackedTrailEntry] = []
-        moved_ids: Set[int] = set()
 
         for f in probe_frames:
             sampled = self._sample_all_entries_at_frame(
-                pool, f, live_frame=live_frame, use_live_cur=use_live_cur
+                self.entries, f, live_frame=live_frame, use_live_cur=use_live_cur
             )
-            for entry in pool:
+            for entry in self.entries:
                 new_pt = sampled.get(entry.source_obj)
                 if new_pt is None:
                     continue
@@ -1134,11 +1044,8 @@ class FluidMotionTrailEngine:
                     entry.world_points[f] = new_pt
                     entry.stale_frames.discard(f)
                     entry.render_snap_dirty = True
-                    eid = id(entry)
-                    if eid not in moved_ids:
-                        moved_ids.add(eid)
-                        moved.append(entry)
-        return moved
+                    return True
+        return False
 
     def schedule_dirty_span_refresh(
         self,
@@ -1149,15 +1056,20 @@ class FluidMotionTrailEngine:
         use_probe_skip: bool = False,
         force_visible_if_empty: bool = False,
         use_live_cur: bool = False,
-        target_entries: Optional[Sequence[TrackedTrailEntry]] = None,
     ) -> int:
         """
-        Surgical incremental refresh with PER-ENTRY selective dirty marking:
-        When `target_entries` is identified (or discovered by probe), ONLY those
-        entries are marked stale & recomputed — untouched trails cost 0 ms!
+        Surgical incremental refresh across ALL tracked entries:
+        1. Captures deleted/retimed key diff `old_keys ^ new_keys` automatically.
+        2. Computes exact disjoint Tier-1 [prev1, next1] and Tier-2 [prev2, next2]
+           spans across driver_objects + tracked targets + extra_keys.
+        3. Optional <2ms probe skip ignores unrelated edits with 0 frames recomputed!
+        4. Updates affected frames for ALL tracked entries in-place so parent/child,
+           IK/FK, blendMatrix, pairBlend & constraint chains NEVER miss an update.
+        5. NEVER clears `world_points` — trail stays 100% solid with zero flicker!
         """
         if not self.prune_missing_entries():
             return 0
+        self._live_moved_since_refresh = False
         self._ensure_display_node()
         start_f, end_f = self._playback_frame_bounds()
         real_cur_i = int(round(cmds.currentTime(q=True)))
@@ -1165,12 +1077,7 @@ class FluidMotionTrailEngine:
         cur_i = int(round(cur_f))
         step = max(1, int(self.increment))
 
-        active_entries: List[TrackedTrailEntry] = (
-            list(target_entries) if target_entries is not None else list(self.entries)
-        )
-        keys_changed, entry_key_diff, entry_all_keys = self._refresh_all_entry_keyframes(
-            start_f, end_f, target_entries=active_entries
-        )
+        keys_changed, entry_key_diff, entry_all_keys = self._refresh_all_entry_keyframes(start_f, end_f)
 
         combined_keys: Set[int] = set(entry_all_keys)
         combined_keys.update(int(round(k)) for k in extra_keys if start_f <= k <= end_f)
@@ -1193,25 +1100,9 @@ class FluidMotionTrailEngine:
                 if pf not in probe_pts and start_f <= pf <= end_f:
                     probe_pts.append(pf)
             if use_probe_skip and not keys_changed:
-                moved = self._probe_targets_changed(
-                    probe_pts, live_frame=real_cur_i, use_live_cur=use_live_cur, candidate_entries=active_entries
-                )
-                if not moved:
+                if not self._probe_targets_changed(probe_pts, live_frame=real_cur_i, use_live_cur=use_live_cur):
                     self._last_refresh_info = "无影响 (跳过)"
                     return 0
-                active_entries = moved
-            if target_entries is not None and len(active_entries) < len(self.entries):
-                # Full visible refresh ONLY for affected entries!
-                vis_frames = list(range(win_s, win_e + 1, step))
-                if win_e not in vis_frames:
-                    vis_frames.append(win_e)
-                vis_frames.sort(key=lambda f: abs(cur_f - f))
-                for entry in active_entries:
-                    entry.stale_frames.update(vis_frames)
-                n_q = self._enqueue_frames_priority(vis_frames, prepend=True)
-                self._last_refresh_info = f"局部 {len(active_entries)}/{len(self.entries)} 条 ({n_q} 帧)"
-                self.push_to_render_bus(trigger_refresh=True)
-                return n_q
             return self.schedule_full_refresh(center_frame=cur_f, full_range=False, clear_cache=False)
 
         if not eff_edited_set:
@@ -1222,7 +1113,7 @@ class FluidMotionTrailEngine:
             eff_edited, sorted(combined_keys), start_f, end_f
         )
 
-        # Probe check to skip unrelated edits AND narrow down moved entries!
+        # Probe check to skip genuinely unrelated edits
         if use_probe_skip and not keys_changed:
             probe_set: List[int] = []
             for ef in eff_edited[:4]:
@@ -1236,13 +1127,9 @@ class FluidMotionTrailEngine:
                         probe_set.append(pf)
                         if len(probe_set) >= 6:
                             break
-            moved = self._probe_targets_changed(
-                probe_set, live_frame=real_cur_i, use_live_cur=use_live_cur, candidate_entries=active_entries
-            )
-            if not moved:
+            if not self._probe_targets_changed(probe_set, live_frame=real_cur_i, use_live_cur=use_live_cur):
                 self._last_refresh_info = "无影响 (跳过)"
                 return 0
-            active_entries = moved
 
         self._use_live_for_cur = bool(use_live_cur)
 
@@ -1278,8 +1165,7 @@ class FluidMotionTrailEngine:
         t1_vis = sorted(t1_vis_set, key=lambda f: abs(cur_f - f))
         t2_vis = sorted(t2_vis_set, key=lambda f: abs(cur_f - f))
 
-        # Selective dirty marking: ONLY active_entries get marked stale!
-        for entry in active_entries:
+        for entry in self.entries:
             entry.stale_frames.update(offscreen_stale)
             entry.stale_frames.update(t1_vis)
             entry.stale_frames.update(t2_vis)
@@ -1299,7 +1185,7 @@ class FluidMotionTrailEngine:
         if total_q > 0 and tier1_spans:
             span_lo = tier1_spans[0][0]
             span_hi = tier1_spans[-1][1]
-            self._last_refresh_info = f"局部 {len(active_entries)}/{len(self.entries)} 条 {span_lo}~{span_hi} ({total_q} 帧)"
+            self._last_refresh_info = f"局部刷新 {span_lo}~{span_hi} ({total_q} 帧)"
         elif keys_changed:
             self._last_refresh_info = "关键帧标记已更新"
 
@@ -1310,23 +1196,18 @@ class FluidMotionTrailEngine:
     def schedule_from_curve_edits(self, edited_curve_names: Sequence[str] = ()) -> int:
         """
         Smart handler triggered by Maya's real `MAnimMessage.addAnimCurveEditedCallback`.
-        Selectively narrows dirty marking to ONLY entries driven by the edited curves!
+        Handles Graph Editor value drag, key retime (old + new frames!), key delete,
+        tangent-handle-only drag, Dope Sheet, Timeline shift-drag, and parent/driver curves.
         """
         if not self.prune_missing_entries():
             return 0
         start_f, end_f = self._playback_frame_bounds()
-        if not self._fast_eval_dirty and not self._fast_eval.is_valid():
-            self._fast_eval_dirty = True
-        self._ensure_fast_eval_compiled(start_f, end_f)
-
         tracked_set = {e.source_obj for e in self.entries} | {e.eval_node for e in self.entries}
+
         edited_frames: Set[int] = set()
         driver_objs: Set[str] = set(cmds.ls(selection=True) or [])
         extra_keys: Set[int] = set()
         touches_tracked_directly = False
-        affected_entries: List[TrackedTrailEntry] = []
-        affected_ids: Set[int] = set()
-        saw_unknown_curve = False
 
         try:
             sel_key_times = cmds.keyframe(q=True, selected=True, timeChange=True) or []
@@ -1356,34 +1237,18 @@ class FluidMotionTrailEngine:
             except Exception:
                 pass
 
-            mapped = self._curve_to_entries.get(crv)
-            if mapped:
+            driven = _resolve_curve_driven_nodes(crv)
+            driver_objs.update(driven)
+            if driven & tracked_set:
                 touches_tracked_directly = True
-                for e in mapped:
-                    eid = id(e)
-                    if eid not in affected_ids:
-                        affected_ids.add(eid)
-                        affected_entries.append(e)
-            else:
-                saw_unknown_curve = True
-                driven = _resolve_curve_driven_nodes(crv)
-                driver_objs.update(driven)
-                if driven & tracked_set:
-                    touches_tracked_directly = True
-                    for e in self.entries:
-                        if (e.source_obj in driven or e.eval_node in driven) and id(e) not in affected_ids:
-                            affected_ids.add(id(e))
-                            affected_entries.append(e)
 
-        narrow_targets = affected_entries if (affected_entries and not saw_unknown_curve) else None
         has_any_edited_info = bool(edited_frames) and not saw_unseen_curve
         return self.schedule_dirty_span_refresh(
             edited_frames=sorted(edited_frames) if has_any_edited_info else [],
             driver_objects=list(driver_objs),
             extra_keys=list(extra_keys),
-            use_probe_skip=(not touches_tracked_directly) or bool(saw_unknown_curve),
+            use_probe_skip=not touches_tracked_directly,
             force_visible_if_empty=not has_any_edited_info,
-            target_entries=narrow_targets,
         )
 
     def schedule_from_graph_editor_edit(self) -> int:
@@ -1391,29 +1256,21 @@ class FluidMotionTrailEngine:
         return self.schedule_from_curve_edits(())
 
     def schedule_from_drag_release(self) -> int:
-        """Smart handler for `DragRelease`: finds moved entries via OM2 and updates ONLY their spans."""
+        """Smart handler for `DragRelease`: never skips when 90ms live watchdog already saw motion!"""
         sel_objs = cmds.ls(selection=True) or []
         cur_i = int(round(cmds.currentTime(q=True)))
-        # Detect specifically which entries moved at cur_i using fast live OM2 matrix reads!
-        live_pts = self._sample_all_entries_at_frame(self.entries, cur_i, live_frame=cur_i, use_live_cur=True)
-        moved_entries: List[TrackedTrailEntry] = []
-        for e in self.entries:
-            np = live_pts.get(e.source_obj)
-            op = e.world_points.get(cur_i)
-            if np is not None and (op is None or _dist_sq(np, op) > 1e-8):
-                moved_entries.append(e)
+        skip_probe = bool(self._live_moved_since_refresh)
+        self._live_moved_since_refresh = False
         return self.schedule_dirty_span_refresh(
             edited_frames=[cur_i],
             driver_objects=sel_objs,
-            use_probe_skip=not bool(moved_entries),
+            use_probe_skip=not skip_probe,
             use_live_cur=True,
-            target_entries=moved_entries if moved_entries else None,
         )
 
     def schedule_from_undo_redo(self) -> int:
-        """Smart handler for `Undo`/`Redo`: re-compiles fast graph & refreshes in-place."""
+        """Smart handler for `Undo`/`Redo`: zero-flicker in-place refresh of visible window."""
         self._curve_key_cache.clear()
-        self._fast_eval_dirty = True
         return self.schedule_full_refresh(clear_cache=False)
 
     def schedule_visible_window_lazy(self, center_frame: Optional[float] = None) -> bool:
@@ -1493,6 +1350,7 @@ class FluidMotionTrailEngine:
                 entry.stale_frames.discard(cur_i)
                 moved = True
         if moved:
+            self._live_moved_since_refresh = True
             for entry in self.entries:
                 if entry.source_obj in self._last_live_pts:
                     entry.render_snap_dirty = True
@@ -1500,7 +1358,7 @@ class FluidMotionTrailEngine:
         return moved
 
     # ------------------------------------------------------------------
-    # Frame Sampling (Cached OM2 MPlugs + FastRigEvaluator + Isolated DG)
+    # Frame Sampling (100% Real Maya DG via Cached OM2 MPlugs + MDGContext)
     # ------------------------------------------------------------------
 
     def _sample_single_entry(
@@ -1673,104 +1531,6 @@ class FluidMotionTrailEngine:
 
         return results
 
-    def _isolated_dg_batch_sample(self, dg_entries: Sequence[TrackedTrailEntry], frames: Sequence[int]) -> None:
-        """
-        Fast single-pass isolated DG fallback for AnimLayers, dynamic constraints,
-        and skinned meshes (suspends VP2, bypasses ONLY untracked render-mesh
-        deformers, uses parallel EM for multi-target batches, restores everything).
-        """
-        if not dg_entries or not frames:
-            return
-        ui_unit = om2.MTime.uiUnit()
-        orig_time = oma.MAnimControl.currentTime()
-        orig_em = None
-        ogs_paused = False
-        gf_saved: Dict[str, int] = {}
-        excluded_shapes: Set[str] = set()
-        for e in self.entries:
-            if e.mode in ("mesh_vtx", "mesh_center") and e.mesh_shape:
-                excluded_shapes.add(e.mesh_shape)
-                excluded_shapes.add(e.mesh_shape.split("|")[-1])
-        need_cam = self.reference_camera != "world" and cmds.objExists(self.reference_camera)
-        cam_dag = None
-        if need_cam:
-            try:
-                sl = om2.MSelectionList()
-                sl.add(self.reference_camera)
-                cam_dag = sl.getDagPath(0)
-            except Exception:
-                cam_dag = None
-
-        cmds.refresh(suspend=True)
-        try:
-            if not cmds.about(batch=True):
-                try:
-                    if not cmds.ogs(q=True, pause=True):
-                        cmds.ogs(pause=True)
-                        ogs_paused = True
-                except Exception:
-                    pass
-            try:
-                cur_em = cmds.evaluationManager(q=True, mode=True)
-                orig_em = cur_em[0] if isinstance(cur_em, (list, tuple)) and cur_em else str(cur_em)
-                want_em = "parallel" if len(dg_entries) >= 4 else "off"
-                if orig_em != want_em:
-                    cmds.evaluationManager(mode=want_em)
-            except Exception:
-                orig_em = None
-
-            # Bypass only safe untracked render-mesh deformers outside Undo
-            with _NoUndo():
-                for gf in cmds.ls(type="geometryFilter") or []:
-                    if not _is_safe_render_mesh_deformer(gf, excluded_shapes):
-                        continue
-                    try:
-                        st = int(cmds.getAttr(f"{gf}.nodeState"))
-                        if st == 0 and cmds.getAttr(f"{gf}.nodeState", settable=True):
-                            cmds.setAttr(f"{gf}.nodeState", 1)
-                            gf_saved[gf] = st
-                    except Exception:
-                        pass
-
-            for f in frames:
-                oma.MAnimControl.setCurrentTime(om2.MTime(float(f), ui_unit))
-                for entry in dg_entries:
-                    pt = self._sample_single_entry(entry, f, is_live=True, ui_unit=ui_unit)
-                    if pt is not None:
-                        entry.world_points[f] = pt
-                        entry.stale_frames.discard(f)
-                        entry.render_snap_dirty = True
-                if cam_dag is not None and f not in self._cam_inv_cache:
-                    try:
-                        self._cam_inv_cache[f] = cam_dag.inclusiveMatrix().inverse()
-                    except Exception:
-                        pass
-        finally:
-            if gf_saved:
-                with _NoUndo():
-                    for gf, st in gf_saved.items():
-                        if cmds.objExists(gf):
-                            try:
-                                cmds.setAttr(f"{gf}.nodeState", st)
-                            except Exception:
-                                pass
-            if orig_em:
-                try:
-                    cmds.evaluationManager(mode=orig_em)
-                except Exception:
-                    pass
-            try:
-                oma.MAnimControl.setCurrentTime(orig_time)
-            except Exception:
-                pass
-            if ogs_paused:
-                try:
-                    if cmds.ogs(q=True, pause=True):
-                        cmds.ogs(pause=True)
-                except Exception:
-                    pass
-            cmds.refresh(suspend=False)
-
     def _get_current_camera_matrix(self) -> Optional[om2.MMatrix]:
         if self.reference_camera == "world" or not cmds.objExists(self.reference_camera):
             return None
@@ -1805,94 +1565,32 @@ class FluidMotionTrailEngine:
 
         limit_sec = max(0.002, (self.budget_ms if budget_ms is None else float(budget_ms)) / 1000.0)
         t0 = time.perf_counter()
-        start_f, end_f = self._playback_frame_bounds()
-        self._ensure_fast_eval_compiled(start_f, end_f)
-
-        ui_unit = om2.MTime.uiUnit()
-        live_frame = int(round(cmds.currentTime(q=True)))
-        need_cam = self.reference_camera != "world" and cmds.objExists(self.reference_camera)
-
-        fast_entries = [e for e in self.entries if e.fast_eval_fn is not None]
-        dg_entries = [e for e in self.entries if e.fast_eval_fn is None]
-
-        # 1) BURST-EVALUATE all fast-compiled entries across ALL pending frames in ~1-10 ms!
-        fast_done = 0
-        if fast_entries:
-            for frame in self._pending_frames:
-                if self._use_live_for_cur and frame == live_frame:
-                    # Live unkeyed drag at current frame: read exact live OM2 matrix
-                    for entry in fast_entries:
-                        if frame not in entry.world_points or frame in entry.stale_frames:
-                            pt = self._sample_single_entry(entry, frame, is_live=True, ui_unit=ui_unit)
-                            if pt is not None:
-                                entry.world_points[frame] = pt
-                                entry.stale_frames.discard(frame)
-                                entry.render_snap_dirty = True
-                else:
-                    mt = om2.MTime(float(frame), ui_unit)
-                    fcache: dict = {}
-                    for entry in fast_entries:
-                        if frame not in entry.world_points or frame in entry.stale_frames:
-                            pt = entry.fast_eval_fn(mt, fcache)
-                            entry.world_points[frame] = pt
-                            entry.stale_frames.discard(frame)
-                            entry.render_snap_dirty = True
-                fast_done += 1
-
-        # 2) If ALL entries are fast-compiled (and camera cache is ready), we're DONE in 1 shot!
-        if not dg_entries and not (need_cam and any(f not in self._cam_inv_cache for f in self._pending_frames)):
-            self._pending_frames.clear()
-            self._pending_set.clear()
-            self._use_live_for_cur = False
-            self._snapshot_live_baseline()
-            self.push_to_render_bus(trigger_refresh=True)
-            self._last_eval_ms = (time.perf_counter() - t0) * 1000.0
-            return fast_done, 0
-
-        # 3) Handle DG fallback entries (and/or reference camera)
-        dg_needed = [
-            f for f in self._pending_frames
-            if (need_cam and f not in self._cam_inv_cache)
-            or any((f not in e.world_points or f in e.stale_frames) for e in dg_entries)
-        ]
-        # Clean out already-satisfied frames from queue
-        self._pending_frames = list(dg_needed)
-        self._pending_set = set(dg_needed)
-
         processed = 0
-        if len(dg_needed) >= 6 and not (self._use_live_for_cur and live_frame in dg_needed):
-            # Single-pass isolated batch DG sweep (up to budget chunk, or all if budget >= 200ms)
-            batch_frames = dg_needed if limit_sec >= 0.2 else dg_needed[: max(8, min(len(dg_needed), 30))]
-            self._isolated_dg_batch_sample(dg_entries, batch_frames)
-            done_set = set(batch_frames)
-            self._pending_frames = [f for f in self._pending_frames if f not in done_set]
-            self._pending_set -= done_set
-            processed = len(batch_frames)
-        else:
-            while self._pending_frames and (processed == 0 or (time.perf_counter() - t0) < limit_sec):
-                frame = self._pending_frames.pop(0)
-                self._pending_set.discard(frame)
-                need_e = [e for e in dg_entries if (frame not in e.world_points or frame in e.stale_frames)]
-                sampled = self._sample_all_entries_at_frame(
-                    need_e, frame, live_frame=live_frame, use_live_cur=self._use_live_for_cur
-                )
-                for entry in need_e:
-                    pt = sampled.get(entry.source_obj)
-                    if pt is not None:
-                        entry.world_points[frame] = pt
-                        entry.stale_frames.discard(frame)
-                        entry.render_snap_dirty = True
-                processed += 1
+        live_frame = int(round(cmds.currentTime(q=True)))
+
+        while self._pending_frames and (processed == 0 or (time.perf_counter() - t0) < limit_sec):
+            frame = self._pending_frames.pop(0)
+            self._pending_set.discard(frame)
+            sampled = self._sample_all_entries_at_frame(
+                self.entries, frame, live_frame=live_frame, use_live_cur=self._use_live_for_cur
+            )
+            for entry in self.entries:
+                pt = sampled.get(entry.source_obj)
+                if pt is not None:
+                    entry.world_points[frame] = pt
+                    entry.stale_frames.discard(frame)
+                    entry.render_snap_dirty = True
+            processed += 1
 
         if not self._pending_frames:
             self._use_live_for_cur = False
             self._snapshot_live_baseline()
 
-        if processed > 0 or fast_done > 0:
+        if processed > 0:
             self.push_to_render_bus(trigger_refresh=True)
 
         self._last_eval_ms = (time.perf_counter() - t0) * 1000.0
-        return max(processed, fast_done), len(self._pending_frames)
+        return processed, len(self._pending_frames)
 
     def process_all_sync(self) -> float:
         t0 = time.perf_counter()
@@ -1934,6 +1632,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
         self._external_pause: bool = False
         self._curve_drag_active: bool = False
         self._force_drag_active_for_test: Optional[bool] = None
+        self._force_ge_focus_for_test: Optional[bool] = None
 
         self._step_timer = QtCore.QTimer(self)
         self._step_timer.setInterval(18)
@@ -2102,14 +1801,23 @@ class FluidMotionTrailRuntime(QtCore.QObject):
             return bool(self._force_drag_active_for_test)
         return _is_mouse_button_down()
 
-    def _is_graph_editor_focused(self) -> bool:
+    def _is_graph_editor_active(self) -> bool:
+        if self._force_ge_focus_for_test is not None:
+            return bool(self._force_ge_focus_for_test)
         if cmds.about(batch=True):
             return False
-        try:
-            focused = str(cmds.getPanel(withFocus=True) or "")
-            return focused.startswith("graphEditor") or focused.startswith("dopeSheetPanel")
-        except Exception:
-            return False
+        for flag in ("withFocus", "underPointer"):
+            try:
+                panel = str(cmds.getPanel(**{flag: True}) or "")
+                if panel.startswith("graphEditor") or panel.startswith("dopeSheetPanel"):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _is_dragging_in_curve_editor(self) -> bool:
+        """Strictly True ONLY while dragging with mouse down inside Graph Editor / Dope Sheet."""
+        return self._is_mouse_pressed() and self._is_graph_editor_active()
 
     def _set_interactive_drag_state(self, active: bool) -> None:
         flag = bool(active)
@@ -2138,7 +1846,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
         else:
             refresh_vp2_views(
                 self.engine.display_shape,
-                force=False,
+                force=True,
                 display_mobj_handle=self.engine._display_shape_handle,
             )
 
@@ -2151,7 +1859,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
             else:
                 refresh_vp2_views(
                     self.engine.display_shape,
-                    force=False,
+                    force=True,
                     display_mobj_handle=self.engine._display_shape_handle,
                 )
             return
@@ -2180,7 +1888,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
                     pass
         except Exception:
             pass
-        if self._is_mouse_pressed():
+        if self._is_dragging_in_curve_editor():
             priority = {"drag": 1, "playback": 2, "curve": 3, "undo": 4, "range": 5}
             if priority["curve"] >= priority.get(self._pending_event_kind or "", 0):
                 self._pending_event_kind = "curve"
@@ -2206,7 +1914,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
             self._debounce_timer.start()
 
     def _flush_debounced_event(self) -> None:
-        if self._is_mouse_pressed() and (self._curve_drag_active or self._pending_event_kind == "curve"):
+        if self._is_dragging_in_curve_editor():
             self._enter_curve_drag_defer()
             return
         kind = self._pending_event_kind
@@ -2235,7 +1943,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
             return
 
         if queued > 0 or self.engine.has_pending_work():
-            self._run_step_now(budget_ms=8.0)
+            self._run_step_now(budget_ms=14.0)
             if self.engine.has_pending_work() and self._can_use_timers() and not self._step_timer.isActive():
                 self._step_timer.start()
         else:
@@ -2247,7 +1955,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
             return
         if self._curve_drag_active or _is_playing_back():
             return
-        if self._is_mouse_pressed() and self._is_graph_editor_focused():
+        if self._is_dragging_in_curve_editor():
             self._enter_curve_drag_defer()
             return
         if self._step_in_flight or self.engine.has_pending_work():
@@ -2348,7 +2056,7 @@ class FluidMotionTrailRuntime(QtCore.QObject):
     def _schedule_safe_step_tick(self) -> None:
         if not self.enabled or self._step_in_flight or self._in_save_detach or self._external_pause:
             return
-        if self._curve_drag_active or (self._is_mouse_pressed() and self._is_graph_editor_focused()):
+        if self._curve_drag_active or self._is_dragging_in_curve_editor():
             return
         if _is_playing_back():
             return
