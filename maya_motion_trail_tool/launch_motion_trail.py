@@ -15,9 +15,11 @@ if "__file__" in globals():
     if _TOOL_ROOT not in sys.path:
         sys.path.insert(0, _TOOL_ROOT)
 
+import maya_motion_trail_tool.fast_eval_graph as _mt0
 import maya_motion_trail_tool.motion_trail_core as _mt1
 import maya_motion_trail_tool.motion_trail_ui as _mt2
 
+importlib.reload(_mt0)
 importlib.reload(_mt1)
 importlib.reload(_mt2)
 
