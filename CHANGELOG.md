@@ -1,8 +1,8 @@
 # 更新日志
 
-## v1.1.0 (2026-12-25)
+## v1.1.0 (2026-12-26)
 
-兼容 **Maya 2022 ~ Maya 2027**（PySide2 / PySide6 通用）。本次小版本主要补齐 `IK ⇄ FK` 双向转换、多绑定适配（重点完善 Advanced Skeleton 5/6 与自定义绑定自动识别），并修复镜像翻转、拉伸、极向量跟随和脚滚联动等问题。`MTrail` 运动轨迹模块未做改动。
+兼容 **Maya 2022 ~ Maya 2027**（PySide2 / PySide6 通用）。本次小版本补齐 `IK ⇄ FK` 双向转换与多绑定适配（重点完善 Advanced Skeleton 5/6 与自定义绑定自动识别），同时优化 `MTrail` 多控制器采样与 VP2 渲染性能，修复曲线编辑器拖拽卡顿和视口拖拽松手漏刷问题。
 
 ### 相比 v1.0.0 新增功能
 
@@ -19,6 +19,10 @@
 5. **AS 原生对齐节点与脚滚/脚趾联动**
    - 绑定存在 `AlignIKToWrist / AlignIKToAnkle / AlignIKToToes` 时直接对齐原生辅助节点；其他绑定改为计算 `ik_ctrl` 到 `ikHandle` 的刚性偏移。
    - `FK → IK` 时自动归零 `IKLeg.roll / rock / swivel`、`Pole.lock` 以及 `RollHeel / RollToes / RollToesEnd`，同步匹配 `IKToes` 与 `stretchy` 拉伸开关（支持超伸自动开启）。
+6. **`MTrail` 多目标渲染优化与曲线编辑器拖拽防卡（VP2 v2.4）**
+   - 采样层改为缓存 OpenMaya `MPlug` + 单帧共享 `MDGContext(MTime)`，走完整真实 Maya DG 的同时省去重复节点查找与命令解析开销。
+   - VP2 绘制层改为跨轨迹全局 GPU 合批，新增世界空间与静态相机二级屏幕缓存（相机未动时 0 ms 重建点阵），同屏帧号上限收敛为 96 个避免多控制器叠字掉帧。
+   - 在曲线编辑器或摄影表按住鼠标拖关键帧/切线手柄期间暂停后台轮询与文字光栅化（线条、圆点与关键帧 `×` 保持常驻参考），松手立即强制刷新 3D 视口，不拦截 3D 视口拖拽与 AutoKey。
 
 ### 修复日志
 
@@ -29,6 +33,7 @@
 - 修复 `IK → FK` 收集源关键帧时漏掉 `RollHeel / RollToes / RollToesEnd / IKToes` 以及 `FKShoulder.Global` 空间开关帧的问题。
 - 修复 `FK → IK` 批量烘焙里“清除原 FK 关键帧”选项未生效，以及报告中最大位置/旋转误差写死 `0.0` 的问题，改为真实 DG 逐帧核验。
 - 修复通用自动识别遇到 `ElbowPart1/2`、`ForearmTwist` 等分段扭转骨、`fk_*_ctrl` 中间控制组或 `setRange.outValueX` 时断链的问题，并将中继节点追踪深度从 4 跳提升到 6 跳。
+- 修复 `MTrail` 在 3D 视口实时拖动控制器后，因 90ms 实时轮询已提前更新当前帧位置而导致松手时相邻弧线区段被误判跳过的问题。
 
 ---
 
